@@ -42,6 +42,8 @@ class _HomeScreenState extends State<HomeScreen>
   late final LocalShareService _service = LocalShareService(
     deviceName: _deviceName,
     onIncomingTransfer: _confirmIncomingTransfer,
+    onIncomingProgress: _handleIncomingProgress,
+    onIncomingTransferEnded: _handleIncomingTransferEnded,
     onTransferReceived: _showReceivedMessage,
     saveDirectory: () => _saveDirectory,
   );
@@ -52,6 +54,10 @@ class _HomeScreenState extends State<HomeScreen>
   String? _settingsError;
   String? _sendingFile;
   TransferProgress? _transferProgress;
+  TransferCancellation? _sendCancellation;
+  String? _receivingFile;
+  TransferProgress? _receiveProgress;
+  TransferCancellation? _receiveCancellation;
   String _deviceName = _defaultDeviceName;
   bool _isHovering = false;
   bool _unattendedTransfers = false;
@@ -715,7 +721,50 @@ class _HomeScreenState extends State<HomeScreen>
         false;
   }
 
+  void _handleIncomingProgress(IncomingTransferProgress update) {
+    if (!mounted) return;
+    setState(() {
+      _receivingFile = update.fileName;
+      _receiveProgress = update.progress;
+      _receiveCancellation = update.cancellation;
+    });
+  }
+
+  void _handleIncomingTransferEnded(String fileName) {
+    if (!mounted || _receivingFile != fileName) return;
+    setState(() {
+      _receivingFile = null;
+      _receiveProgress = null;
+      _receiveCancellation = null;
+    });
+  }
+
+  void _cancelReceive() {
+    final cancellation = _receiveCancellation;
+    if (cancellation == null) return;
+    setState(() {
+      _receivingFile = null;
+      _receiveProgress = null;
+      _receiveCancellation = null;
+    });
+    cancellation.cancel();
+    _showMessage('Incoming transfer cancelled.');
+  }
+
+  void _cancelSend() {
+    final cancellation = _sendCancellation;
+    if (cancellation == null) return;
+    cancellation.cancel();
+  }
+
   void _showReceivedMessage(ReceivedFile file) {
+    if (mounted) {
+      setState(() {
+        _receivingFile = null;
+        _receiveProgress = null;
+        _receiveCancellation = null;
+      });
+    }
     unawaited(
       TransferNotifications.show(
         title: 'File received',
@@ -767,8 +816,10 @@ class _HomeScreenState extends State<HomeScreen>
     while (_pendingFiles.isNotEmpty && mounted) {
       final file = _pendingFiles.first;
       final fileName = file.uri.pathSegments.last;
+      final cancellation = TransferCancellation();
       setState(() {
         _sendingFile = fileName;
+        _sendCancellation = cancellation;
         _transferProgress = const TransferProgress(
           phase: TransferPhase.preparing,
         );
@@ -778,15 +829,26 @@ class _HomeScreenState extends State<HomeScreen>
           file,
           recipient,
           compress: _compressBeforeSending,
+          cancellation: cancellation,
           onProgress: (progress) {
             if (!mounted) return;
             setState(() => _transferProgress = progress);
           },
         );
+      } on TransferCancelledException {
+        if (!mounted) return;
+        setState(() {
+          _sendingFile = null;
+          _sendCancellation = null;
+          _transferProgress = null;
+        });
+        _showMessage('Transfer cancelled.');
+        break;
       } catch (error) {
         if (mounted) {
           setState(() {
             _sendingFile = null;
+            _sendCancellation = null;
             _transferProgress = null;
           });
         }
@@ -805,6 +867,7 @@ class _HomeScreenState extends State<HomeScreen>
       setState(() {
         _pendingFiles.remove(file);
         _sendingFile = null;
+        _sendCancellation = null;
         _transferProgress = null;
       });
     }
@@ -812,6 +875,7 @@ class _HomeScreenState extends State<HomeScreen>
     if (mounted) {
       setState(() {
         _sendingFile = null;
+        _sendCancellation = null;
         _transferProgress = null;
       });
       if (sentCount > 0) {
@@ -1078,6 +1142,15 @@ class _HomeScreenState extends State<HomeScreen>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (_receivingFile != null) ...[
+          _TransferProgressCard(
+            fileName: _receivingFile!,
+            progress: _receiveProgress,
+            receiving: true,
+            onCancel: _cancelReceive,
+          ),
+          const SizedBox(height: 18),
+        ],
         _SectionHeading(title: 'Send files'),
         const SizedBox(height: 14),
         _buildDropArea(),
@@ -1120,6 +1193,7 @@ class _HomeScreenState extends State<HomeScreen>
           _TransferProgressCard(
             fileName: _sendingFile!,
             progress: _transferProgress,
+            onCancel: _cancelSend,
           ),
         ],
         const SizedBox(height: 16),
@@ -1308,24 +1382,39 @@ class _SectionHeading extends StatelessWidget {
 }
 
 class _TransferProgressCard extends StatelessWidget {
-  const _TransferProgressCard({required this.fileName, required this.progress});
+  const _TransferProgressCard({
+    required this.fileName,
+    required this.progress,
+    this.receiving = false,
+    this.onCancel,
+  });
 
   final String fileName;
   final TransferProgress? progress;
+  final bool receiving;
+  final VoidCallback? onCancel;
 
   @override
   Widget build(BuildContext context) {
     final current = progress;
     final phase = current?.phase ?? TransferPhase.preparing;
     final fraction = current?.fraction;
-    final percent = fraction == null ? null : (fraction * 100).round();
+    final percent = fraction == null
+        ? null
+        : fraction >= 1
+        ? 100
+        : (fraction * 100).floor().clamp(0, 99);
     final status = switch (phase) {
-      TransferPhase.preparing => 'Preparing…',
+      TransferPhase.preparing =>
+        receiving ? 'Preparing to receive…' : 'Preparing…',
       TransferPhase.compressing => 'Compressing…',
       TransferPhase.awaitingApproval => 'Waiting for approval…',
       TransferPhase.sending =>
         percent == null ? 'Sending…' : 'Sending… $percent%',
+      TransferPhase.receiving =>
+        percent == null ? 'Receiving…' : 'Receiving… $percent%',
     };
+    final barValue = percent == null ? null : percent / 100;
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -1338,10 +1427,12 @@ class _TransferProgressCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              const Icon(
-                Icons.upload_file_outlined,
+              Icon(
+                receiving
+                    ? Icons.downloading_outlined
+                    : Icons.upload_file_outlined,
                 size: 20,
-                color: Color(0xFFB7E27A),
+                color: const Color(0xFFB7E27A),
               ),
               const SizedBox(width: 11),
               Expanded(
@@ -1365,15 +1456,56 @@ class _TransferProgressCard extends StatelessWidget {
                   ],
                 ),
               ),
+              if (onCancel != null)
+                TextButton(
+                  onPressed: onCancel,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    foregroundColor: const Color(0xFFFF8B80),
+                  ),
+                  child: const Text('Cancel'),
+                ),
             ],
           ),
           const SizedBox(height: 10),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(4),
-            child: LinearProgressIndicator(value: fraction, minHeight: 7),
-          ),
+          _TransferProgressBar(value: barValue),
         ],
       ),
+    );
+  }
+}
+
+class _TransferProgressBar extends StatelessWidget {
+  const _TransferProgressBar({this.value});
+
+  final double? value;
+
+  @override
+  Widget build(BuildContext context) {
+    const radius = BorderRadius.all(Radius.circular(4));
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final fraction = value?.clamp(0.0, 1.0);
+        return Container(
+          height: 7,
+          decoration: const BoxDecoration(
+            color: Color(0xFF2A2E32),
+            borderRadius: radius,
+          ),
+          child: fraction == null || fraction <= 0
+              ? const SizedBox.shrink()
+              : Align(
+                  alignment: Alignment.centerLeft,
+                  child: Container(
+                    width: constraints.maxWidth * fraction,
+                    decoration: const BoxDecoration(
+                      color: Color(0xFFB7E27A),
+                      borderRadius: radius,
+                    ),
+                  ),
+                ),
+        );
+      },
     );
   }
 }

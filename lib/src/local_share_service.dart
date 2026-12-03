@@ -8,7 +8,13 @@ import 'package:path_provider/path_provider.dart';
 
 import 'nearby_device.dart';
 
-enum TransferPhase { preparing, compressing, awaitingApproval, sending }
+enum TransferPhase {
+  preparing,
+  compressing,
+  awaitingApproval,
+  sending,
+  receiving,
+}
 
 class TransferProgress {
   const TransferProgress({required this.phase, this.sent = 0, this.total = 0});
@@ -18,16 +24,77 @@ class TransferProgress {
   final int total;
 
   double? get fraction {
-    if (phase != TransferPhase.sending) return null;
+    if (phase != TransferPhase.sending && phase != TransferPhase.receiving) {
+      return null;
+    }
     if (total <= 0) return 1;
     return (sent / total).clamp(0, 1).toDouble();
   }
+}
+
+class TransferCancelledException implements Exception {
+  const TransferCancelledException();
+
+  @override
+  String toString() => 'The transfer was cancelled.';
+}
+
+/// Lets the UI stop a transfer that is already in progress.
+class TransferCancellation {
+  bool _cancelled = false;
+  final List<void Function()> _listeners = [];
+
+  bool get isCancelled => _cancelled;
+
+  void addListener(void Function() listener) {
+    if (_cancelled) {
+      listener();
+      return;
+    }
+    _listeners.add(listener);
+  }
+
+  void removeListener(void Function() listener) {
+    _listeners.remove(listener);
+  }
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    final listeners = List<void Function()>.of(_listeners);
+    _listeners.clear();
+    for (final listener in listeners) {
+      try {
+        listener();
+      } on Object {
+        // Cancellation must still reach the remaining listeners.
+      }
+    }
+  }
+
+  void throwIfCancelled() {
+    if (_cancelled) throw const TransferCancelledException();
+  }
+}
+
+class IncomingTransferProgress {
+  const IncomingTransferProgress({
+    required this.fileName,
+    required this.progress,
+    required this.cancellation,
+  });
+
+  final String fileName;
+  final TransferProgress progress;
+  final TransferCancellation cancellation;
 }
 
 class LocalShareService {
   LocalShareService({
     required String deviceName,
     required this.onIncomingTransfer,
+    required this.onIncomingProgress,
+    required this.onIncomingTransferEnded,
     required this.onTransferReceived,
     required this.saveDirectory,
   }) : _deviceName = deviceName, // ignore: prefer_initializing_formals
@@ -52,6 +119,8 @@ class LocalShareService {
   }
 
   final Future<bool> Function(IncomingTransfer transfer) onIncomingTransfer;
+  final void Function(IncomingTransferProgress progress) onIncomingProgress;
+  final void Function(String fileName) onIncomingTransferEnded;
   final void Function(ReceivedFile file) onTransferReceived;
   final String? Function() saveDirectory;
   final String _deviceId;
@@ -148,6 +217,7 @@ class LocalShareService {
     File file,
     NearbyDevice device, {
     bool compress = false,
+    TransferCancellation? cancellation,
     void Function(TransferProgress progress)? onProgress,
   }) async {
     final currentDevice = device.serverPresetId == null
@@ -169,6 +239,7 @@ class LocalShareService {
     final size = await file.length();
     File? compressedFile;
     try {
+      cancellation?.throwIfCancelled();
       final File transferFile;
       if (compress) {
         onProgress?.call(
@@ -182,6 +253,7 @@ class LocalShareService {
             .openRead()
             .transform(gzip.encoder)
             .pipe(compressedFile.openWrite());
+        cancellation?.throwIfCancelled();
         transferFile = compressedFile;
       } else {
         transferFile = file;
@@ -194,8 +266,14 @@ class LocalShareService {
         originalSize: size,
         transferSize: await transferFile.length(),
         compressed: compress,
+        cancellation: cancellation,
         onProgress: onProgress,
       );
+    } catch (error) {
+      if (cancellation?.isCancelled ?? false) {
+        throw const TransferCancelledException();
+      }
+      rethrow;
     } finally {
       if (compressedFile != null && await compressedFile.exists()) {
         await compressedFile.delete();
@@ -210,6 +288,7 @@ class LocalShareService {
     required int originalSize,
     required int transferSize,
     required bool compressed,
+    required TransferCancellation? cancellation,
     required void Function(TransferProgress progress)? onProgress,
   }) async {
     final fileName = file.uri.pathSegments.last;
@@ -221,11 +300,13 @@ class LocalShareService {
         originalSize: originalSize,
         transferSize: transferSize,
         compressed: compressed,
+        cancellation: cancellation,
         onProgress: onProgress,
       );
       return;
     }
 
+    cancellation?.throwIfCancelled();
     onProgress?.call(
       const TransferProgress(phase: TransferPhase.awaitingApproval),
     );
@@ -242,9 +323,17 @@ class LocalShareService {
       ..headers.set('X-LocalDrop-Compressed', '$compressed')
       ..contentLength = 0;
 
-    final approval = await approvalRequest.close().timeout(
-      const Duration(hours: 12),
-    );
+    void abortApproval() => approvalRequest.abort();
+    cancellation?.addListener(abortApproval);
+    late final HttpClientResponse approval;
+    try {
+      approval = await approvalRequest.close().timeout(
+        const Duration(hours: 12),
+      );
+    } finally {
+      cancellation?.removeListener(abortApproval);
+    }
+    cancellation?.throwIfCancelled();
     final ticket = await _responseBody(approval);
     if (approval.statusCode != HttpStatus.ok || ticket.isEmpty) {
       throw HttpException(
@@ -255,6 +344,7 @@ class LocalShareService {
       );
     }
 
+    cancellation?.throwIfCancelled();
     final uploadUri = server.resolve('/api/upload');
     final uploadRequest = await _httpClient
         .postUrl(uploadUri)
@@ -263,13 +353,23 @@ class LocalShareService {
       ..headers.set('X-LocalDrop-Token', device.token)
       ..headers.set('X-LocalDrop-Ticket', ticket)
       ..contentLength = transferSize;
-    await uploadRequest.addStream(
-      _reportProgress(transferFile.openRead(), transferSize, onProgress),
-    );
-
-    final upload = await uploadRequest.close().timeout(
-      const Duration(hours: 12),
-    );
+    void abortUpload() => uploadRequest.abort();
+    cancellation?.addListener(abortUpload);
+    late final HttpClientResponse upload;
+    try {
+      await uploadRequest.addStream(
+        _reportProgress(
+          transferFile.openRead(),
+          transferSize,
+          onProgress,
+          cancellation: cancellation,
+        ),
+      );
+      upload = await uploadRequest.close().timeout(const Duration(hours: 12));
+    } finally {
+      cancellation?.removeListener(abortUpload);
+    }
+    cancellation?.throwIfCancelled();
     final message = await _responseBody(upload);
     if (upload.statusCode != HttpStatus.ok) {
       throw HttpException(
@@ -293,6 +393,7 @@ class LocalShareService {
     required int originalSize,
     required int transferSize,
     required bool compressed,
+    required TransferCancellation? cancellation,
     required void Function(TransferProgress progress)? onProgress,
   }) async {
     final preset = _serverPreset;
@@ -304,6 +405,7 @@ class LocalShareService {
       throw const HttpException('The selected server is no longer active.');
     }
 
+    cancellation?.throwIfCancelled();
     onProgress?.call(
       const TransferProgress(phase: TransferPhase.awaitingApproval),
     );
@@ -312,6 +414,7 @@ class LocalShareService {
       preset,
       'POST',
       '/api/server/request',
+      cancellation: cancellation,
       jsonBody: {
         'senderId': _deviceId,
         'recipientId': recipientId,
@@ -321,6 +424,7 @@ class LocalShareService {
         'compressed': compressed,
       },
     ).timeout(const Duration(hours: 12));
+    cancellation?.throwIfCancelled();
     final approvalBody = await _responseBody(approval);
     if (approval.statusCode != HttpStatus.ok) {
       throw HttpException(
@@ -339,6 +443,7 @@ class LocalShareService {
       );
     }
 
+    cancellation?.throwIfCancelled();
     final uploadPath = Uri(
       path: '/api/server/upload',
       queryParameters: {'ticket': ticket, 'senderId': _deviceId},
@@ -347,13 +452,16 @@ class LocalShareService {
       preset,
       'POST',
       uploadPath,
+      cancellation: cancellation,
       bodyStream: _reportProgress(
         transferFile.openRead(),
         transferSize,
         onProgress,
+        cancellation: cancellation,
       ),
       contentLength: transferSize,
     );
+    cancellation?.throwIfCancelled();
     final uploadBody = await _responseBody(upload);
     if (upload.statusCode != HttpStatus.ok) {
       throw HttpException(
@@ -375,19 +483,21 @@ class LocalShareService {
   Stream<List<int>> _reportProgress(
     Stream<List<int>> source,
     int total,
-    void Function(TransferProgress progress)? onProgress,
-  ) async* {
-    if (onProgress == null) {
+    void Function(TransferProgress progress)? onProgress, {
+    TransferCancellation? cancellation,
+  }) async* {
+    if (onProgress == null && cancellation == null) {
       yield* source;
       return;
     }
     var sent = 0;
-    onProgress(
+    onProgress?.call(
       TransferProgress(phase: TransferPhase.sending, sent: sent, total: total),
     );
     await for (final chunk in source) {
+      cancellation?.throwIfCancelled();
       sent += chunk.length;
-      onProgress(
+      onProgress?.call(
         TransferProgress(
           phase: TransferPhase.sending,
           sent: sent,
@@ -405,26 +515,33 @@ class LocalShareService {
     Object? jsonBody,
     Stream<List<int>>? bodyStream,
     int? contentLength,
+    TransferCancellation? cancellation,
   }) async {
     final uri = _serverUri(preset, path);
     final request = method == 'GET'
         ? await _httpClient.getUrl(uri)
         : await _httpClient.postUrl(uri);
-    request.headers.set('X-LocalDrop-Key', preset.accessKey);
-    if (jsonBody != null) {
-      final bytes = utf8.encode(jsonEncode(jsonBody));
-      request
-        ..headers.contentType = ContentType.json
-        ..contentLength = bytes.length
-        ..add(bytes);
-    } else if (bodyStream != null) {
-      if (contentLength == null || contentLength < 0) {
-        throw ArgumentError.value(contentLength, 'contentLength');
+    void abort() => request.abort();
+    cancellation?.addListener(abort);
+    try {
+      request.headers.set('X-LocalDrop-Key', preset.accessKey);
+      if (jsonBody != null) {
+        final bytes = utf8.encode(jsonEncode(jsonBody));
+        request
+          ..headers.contentType = ContentType.json
+          ..contentLength = bytes.length
+          ..add(bytes);
+      } else if (bodyStream != null) {
+        if (contentLength == null || contentLength < 0) {
+          throw ArgumentError.value(contentLength, 'contentLength');
+        }
+        request.contentLength = contentLength;
+        await request.addStream(bodyStream);
       }
-      request.contentLength = contentLength;
-      await request.addStream(bodyStream);
+      return await request.close().timeout(const Duration(hours: 12));
+    } finally {
+      cancellation?.removeListener(abort);
     }
-    return request.close().timeout(const Duration(hours: 12));
   }
 
   Uri _serverUri(ServerPreset preset, String value) {
@@ -667,12 +784,36 @@ class LocalShareService {
       return;
     }
 
+    final name = fileName;
+    final cancellation = TransferCancellation();
+    void reportProgress(TransferProgress progress) {
+      onIncomingProgress(
+        IncomingTransferProgress(
+          fileName: name,
+          progress: progress,
+          cancellation: cancellation,
+        ),
+      );
+    }
+
     try {
+      reportProgress(
+        TransferProgress(
+          phase: TransferPhase.receiving,
+          sent: 0,
+          total: originalSize,
+        ),
+      );
       final path = Uri(
         path: '/api/server/download',
         queryParameters: {'id': id, 'deviceId': _deviceId},
       ).toString();
-      final response = await _serverRequest(preset, 'GET', path);
+      final response = await _serverRequest(
+        preset,
+        'GET',
+        path,
+        cancellation: cancellation,
+      );
       if (response.statusCode != HttpStatus.ok ||
           response.contentLength != transferSize) {
         final body = await _responseBody(response);
@@ -684,8 +825,10 @@ class LocalShareService {
       }
       await _saveIncomingStream(
         incoming: compressed ? gzip.decoder.bind(response) : response,
-        fileName: fileName,
+        fileName: name,
         originalSize: originalSize,
+        cancellation: cancellation,
+        onProgress: reportProgress,
       );
       _completedRelayTransfers.add(id);
       final finish = await _serverRequest(
@@ -697,10 +840,17 @@ class LocalShareService {
       if (finish.statusCode != HttpStatus.ok) {
         throw HttpException(await _responseBody(finish));
       }
+    } on TransferCancelledException {
+      _completedRelayTransfers.add(id);
     } on Exception catch (error) {
-      _setServerError(error);
+      if (cancellation.isCancelled) {
+        _completedRelayTransfers.add(id);
+      } else {
+        _setServerError(error);
+      }
     } finally {
       _activeRelayTransfers.remove(id);
+      onIncomingTransferEnded(name);
     }
   }
 
@@ -907,6 +1057,7 @@ class LocalShareService {
       compressed: compressedValue == 'true',
       senderAddress:
           request.connectionInfo?.remoteAddress.address ?? 'Unknown device',
+      cancellation: TransferCancellation(),
       expiresAt: DateTime.now().add(const Duration(minutes: 10)),
     );
     response.statusCode = HttpStatus.ok;
@@ -937,20 +1088,44 @@ class LocalShareService {
       return;
     }
     _pendingUploads.remove(ticket);
+    final cancellation = upload.cancellation;
+    void reportProgress(TransferProgress progress) {
+      onIncomingProgress(
+        IncomingTransferProgress(
+          fileName: upload.fileName,
+          progress: progress,
+          cancellation: cancellation,
+        ),
+      );
+    }
 
     try {
+      reportProgress(
+        TransferProgress(
+          phase: TransferPhase.receiving,
+          sent: 0,
+          total: upload.originalSize,
+        ),
+      );
       await _saveIncomingStream(
         incoming: upload.compressed ? gzip.decoder.bind(request) : request,
         fileName: upload.fileName,
         originalSize: upload.originalSize,
+        cancellation: cancellation,
+        onProgress: reportProgress,
       );
       response.statusCode = HttpStatus.ok;
       response.write('File received.');
       await response.close();
       return;
+    } on TransferCancelledException {
+      response.statusCode = HttpStatus.badRequest;
+      response.write('The transfer was cancelled.');
     } catch (error) {
       response.statusCode = HttpStatus.internalServerError;
       response.write('The file could not be saved: $error');
+    } finally {
+      onIncomingTransferEnded(upload.fileName);
     }
     await response.close();
   }
@@ -959,6 +1134,8 @@ class LocalShareService {
     required Stream<List<int>> incoming,
     required String fileName,
     required int originalSize,
+    TransferCancellation? cancellation,
+    void Function(TransferProgress progress)? onProgress,
   }) async {
     final safeName = safeIncomingFileName(fileName);
     final destination = saveDirectory();
@@ -976,7 +1153,15 @@ class LocalShareService {
       );
       sink = outputFile.openWrite();
       var receivedBytes = 0;
+      onProgress?.call(
+        TransferProgress(
+          phase: TransferPhase.receiving,
+          sent: receivedBytes,
+          total: originalSize,
+        ),
+      );
       await for (final chunk in incoming) {
+        cancellation?.throwIfCancelled();
         receivedBytes += chunk.length;
         if (receivedBytes > originalSize) {
           throw const FormatException(
@@ -984,6 +1169,13 @@ class LocalShareService {
           );
         }
         sink.add(chunk);
+        onProgress?.call(
+          TransferProgress(
+            phase: TransferPhase.receiving,
+            sent: receivedBytes,
+            total: originalSize,
+          ),
+        );
       }
       if (receivedBytes != originalSize) {
         throw const FormatException('The transfer ended unexpectedly.');
@@ -1080,6 +1272,7 @@ class _PendingUpload {
     required this.transferSize,
     required this.compressed,
     required this.senderAddress,
+    required this.cancellation,
     required this.expiresAt,
   });
 
@@ -1088,5 +1281,6 @@ class _PendingUpload {
   final int transferSize;
   final bool compressed;
   final String senderAddress;
+  final TransferCancellation cancellation;
   final DateTime expiresAt;
 }

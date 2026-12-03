@@ -12,7 +12,8 @@ same local network. It does not require an account or an external server.
 - Adds files through the file picker or Windows drag and drop.
 - Requests approval on the receiving device before saving each file.
 - Offers an optional unattended mode that accepts incoming transfers without prompts.
-- Shows a progress bar while files are being sent.
+- Shows progress while files are being sent or received.
+- Lets you cancel an active transfer.
 - Sends a notification when a file is sent or received.
 - Lets you rename your device as it appears to nearby devices.
 - Compresses outgoing files on request.
