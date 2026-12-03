@@ -1,0 +1,676 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+class ServerClient {
+  const ServerClient({
+    required this.id,
+    required this.name,
+    required this.address,
+    required this.port,
+    required this.connectedAt,
+  });
+
+  final String id;
+  final String name;
+  final String address;
+  final int port;
+  final DateTime connectedAt;
+}
+
+class LocalDropServerService {
+  static const _clientTimeout = Duration(seconds: 15);
+  static const _requestTimeout = Duration(minutes: 2);
+  static const _transferTimeout = Duration(hours: 2);
+  static const _maxMetadataBytes = 64 * 1024;
+  static const _maxTransferBytes = 10 * 1024 * 1024 * 1024;
+
+  final Map<String, _ConnectedClient> _clients = {};
+  final Map<String, _PendingRequest> _requests = {};
+  final Map<String, _PendingRequest> _approvedTickets = {};
+  final Map<String, _RelayTransfer> _transfers = {};
+  final StreamController<List<ServerClient>> _clientsController =
+      StreamController<List<ServerClient>>.broadcast();
+
+  HttpServer? _server;
+  Timer? _cleanupTimer;
+  bool _relayMode = true;
+  bool _allowInternet = false;
+  String _accessKey = '';
+  String? _lastError;
+
+  Stream<List<ServerClient>> get clients => _clientsController.stream;
+  bool get isRunning => _server != null;
+  int? get boundPort => _server?.port;
+  String? get lastError => _lastError;
+
+  Future<void> start({
+    required int port,
+    required bool relayMode,
+    required bool allowInternet,
+    required String accessKey,
+    String? certificatePath,
+    String? privateKeyPath,
+  }) async {
+    if (isRunning) return;
+    if (port < 1 || port > 65535) {
+      throw const FormatException(
+        'The server port must be between 1 and 65535.',
+      );
+    }
+    if (accessKey.length < 32) {
+      throw const FormatException('The server access key is invalid.');
+    }
+    if (allowInternet &&
+        (certificatePath == null ||
+            privateKeyPath == null ||
+            certificatePath.isEmpty ||
+            privateKeyPath.isEmpty)) {
+      throw const FormatException(
+        'Choose a TLS certificate and private key before enabling Internet access.',
+      );
+    }
+
+    _relayMode = relayMode;
+    _allowInternet = allowInternet;
+    _accessKey = accessKey;
+
+    try {
+      if (allowInternet) {
+        final context = SecurityContext()
+          ..useCertificateChain(certificatePath!)
+          ..usePrivateKey(privateKeyPath!);
+        _server = await HttpServer.bindSecure(
+          InternetAddress.anyIPv4,
+          port,
+          context,
+        );
+      } else {
+        _server = await HttpServer.bind(InternetAddress.anyIPv4, port);
+      }
+
+      _server!.listen(
+        _handleRequest,
+        onError: (Object error, StackTrace stackTrace) {
+          _lastError = error.toString();
+        },
+      );
+      _lastError = null;
+      _cleanupTimer = Timer.periodic(
+        const Duration(seconds: 5),
+        (_) => _cleanupExpired(),
+      );
+      _publishClients();
+    } catch (_) {
+      await stop();
+      rethrow;
+    }
+  }
+
+  void setRelayMode(bool enabled) {
+    _relayMode = enabled;
+  }
+
+  Future<void> stop() async {
+    _cleanupTimer?.cancel();
+    _cleanupTimer = null;
+    final server = _server;
+    _server = null;
+    await server?.close(force: true);
+
+    for (final request in _requests.values) {
+      if (!request.decision.isCompleted) request.decision.complete(false);
+    }
+    _requests.clear();
+    _approvedTickets.clear();
+    for (final transfer in _transfers.values) {
+      await _deleteTransferFile(transfer);
+    }
+    _transfers.clear();
+    _clients.clear();
+    _publishClients();
+  }
+
+  Future<void> _handleRequest(HttpRequest request) async {
+    if (!_allowInternet &&
+        !_isPrivateAddress(request.connectionInfo?.remoteAddress)) {
+      await _writeError(
+        request.response,
+        HttpStatus.forbidden,
+        'This server only accepts connections from private networks.',
+      );
+      return;
+    }
+    if (request.headers.value('X-LocalDrop-Key') != _accessKey) {
+      await _writeError(
+        request.response,
+        HttpStatus.forbidden,
+        'The server access key is incorrect.',
+      );
+      return;
+    }
+
+    switch ('${request.method} ${request.uri.path}') {
+      case 'POST /api/server/heartbeat':
+        await _handleHeartbeat(request);
+        return;
+      case 'GET /api/server/requests':
+        await _handleListRequests(request);
+        return;
+      case 'POST /api/server/request':
+        await _handleSendRequest(request);
+        return;
+      case 'POST /api/server/decision':
+        await _handleDecision(request);
+        return;
+      case 'POST /api/server/upload':
+        await _handleUpload(request);
+        return;
+      case 'GET /api/server/inbox':
+        await _handleInbox(request);
+        return;
+      case 'GET /api/server/download':
+        await _handleDownload(request);
+        return;
+      case 'POST /api/server/finish':
+        await _handleFinish(request);
+        return;
+      default:
+        await _writeError(request.response, HttpStatus.notFound, 'Not found.');
+    }
+  }
+
+  Future<void> _handleHeartbeat(HttpRequest request) async {
+    final body = await _readJson(request);
+    if (body == null) return;
+
+    final id = body['id'];
+    final name = body['name'];
+    final port = body['port'];
+    final token = body['token'];
+    final remoteAddress = request.connectionInfo?.remoteAddress.address;
+    if (id is! String ||
+        id.isEmpty ||
+        id.length > 128 ||
+        name is! String ||
+        name.trim().isEmpty ||
+        name.length > 128 ||
+        port is! int ||
+        port < 1 ||
+        port > 65535 ||
+        token is! String ||
+        token.isEmpty ||
+        remoteAddress == null) {
+      await _writeError(
+        request.response,
+        HttpStatus.badRequest,
+        'Device registration is invalid.',
+      );
+      return;
+    }
+
+    _clients[id] = _ConnectedClient(
+      id: id,
+      name: name.trim(),
+      address: remoteAddress,
+      port: port,
+      token: token,
+      lastSeen: DateTime.now(),
+    );
+    _publishClients();
+
+    final responseClients = _clients.values
+        .where((client) => client.id != id)
+        .map(
+          (client) => {
+            'id': client.id,
+            'name': client.name,
+            'address': client.address,
+            'port': client.port,
+            'token': client.token,
+          },
+        )
+        .toList();
+    await _writeJson(request.response, {
+      'mode': _relayMode ? 'relay' : 'discovery',
+      'clients': responseClients,
+    });
+  }
+
+  Future<void> _handleListRequests(HttpRequest request) async {
+    final deviceId = request.uri.queryParameters['deviceId'];
+    if (deviceId == null || !_clients.containsKey(deviceId)) {
+      await _writeError(
+        request.response,
+        HttpStatus.badRequest,
+        'A connected device ID is required.',
+      );
+      return;
+    }
+    final pending = _requests.values
+        .where((item) => item.recipientId == deviceId && !item.approved)
+        .map(
+          (item) => {
+            'id': item.id,
+            'senderId': item.senderId,
+            'senderName': item.senderName,
+            'fileName': item.fileName,
+            'originalSize': item.originalSize,
+          },
+        )
+        .toList();
+    await _writeJson(request.response, {'requests': pending});
+  }
+
+  Future<void> _handleSendRequest(HttpRequest request) async {
+    if (!_relayMode) {
+      await _writeError(
+        request.response,
+        HttpStatus.conflict,
+        'This server is in discovery-only mode.',
+      );
+      return;
+    }
+    final body = await _readJson(request);
+    if (body == null) return;
+
+    final senderId = body['senderId'];
+    final recipientId = body['recipientId'];
+    final fileNameValue = body['fileName'];
+    final originalSize = body['originalSize'];
+    final transferSize = body['transferSize'];
+    final compressed = body['compressed'];
+    final sender = senderId is String ? _clients[senderId] : null;
+    final recipient = recipientId is String ? _clients[recipientId] : null;
+    if (sender == null ||
+        recipient == null ||
+        senderId == recipientId ||
+        originalSize is! int ||
+        transferSize is! int ||
+        originalSize < 0 ||
+        transferSize < 0 ||
+        originalSize > _maxTransferBytes ||
+        transferSize > _maxTransferBytes ||
+        compressed is! bool ||
+        fileNameValue is! String ||
+        fileNameValue.isEmpty ||
+        fileNameValue.length > 255) {
+      await _writeError(
+        request.response,
+        HttpStatus.badRequest,
+        'The transfer request is invalid or a device is offline.',
+      );
+      return;
+    }
+
+    final item = _PendingRequest(
+      id: _randomHex(16),
+      ticket: _randomHex(24),
+      senderId: sender.id,
+      senderName: sender.name,
+      recipientId: recipient.id,
+      fileName: fileNameValue,
+      originalSize: originalSize,
+      transferSize: transferSize,
+      compressed: compressed,
+      expiresAt: DateTime.now().add(_requestTimeout),
+    );
+    _requests[item.id] = item;
+
+    final approved = await item.decision.future.timeout(
+      _requestTimeout,
+      onTimeout: () => false,
+    );
+    _requests.remove(item.id);
+    if (!approved) {
+      await _writeError(
+        request.response,
+        HttpStatus.forbidden,
+        'The recipient declined or did not respond in time.',
+      );
+      return;
+    }
+
+    item.approved = true;
+    _approvedTickets[item.ticket] = item;
+    await _writeJson(request.response, {'ticket': item.ticket});
+  }
+
+  Future<void> _handleDecision(HttpRequest request) async {
+    final body = await _readJson(request);
+    if (body == null) return;
+
+    final id = body['id'];
+    final deviceId = body['deviceId'];
+    final accept = body['accept'];
+    final item = id is String ? _requests[id] : null;
+    if (item == null ||
+        item.recipientId != deviceId ||
+        accept is! bool ||
+        item.decision.isCompleted) {
+      await _writeError(
+        request.response,
+        HttpStatus.badRequest,
+        'This transfer request is no longer available.',
+      );
+      return;
+    }
+    item.decision.complete(accept);
+    await _writeJson(request.response, {'accepted': accept});
+  }
+
+  Future<void> _handleUpload(HttpRequest request) async {
+    final ticket = request.uri.queryParameters['ticket'];
+    final senderId = request.uri.queryParameters['senderId'];
+    final item = ticket == null ? null : _approvedTickets[ticket];
+    if (item == null ||
+        senderId != item.senderId ||
+        request.contentLength != item.transferSize ||
+        item.expiresAt.isBefore(DateTime.now())) {
+      await _writeError(
+        request.response,
+        HttpStatus.forbidden,
+        'This upload is not approved or does not match the request.',
+      );
+      return;
+    }
+
+    final file = File(
+      '${Directory.systemTemp.path}${Platform.pathSeparator}'
+      'localdrop-relay-${_randomHex(16)}.tmp',
+    );
+    var received = 0;
+    try {
+      final sink = file.openWrite();
+      await for (final chunk in request) {
+        received += chunk.length;
+        if (received > item.transferSize) {
+          throw const FormatException('The upload exceeds the approved size.');
+        }
+        sink.add(chunk);
+      }
+      await sink.close();
+      if (received != item.transferSize) {
+        throw const FormatException('The upload ended unexpectedly.');
+      }
+    } catch (error) {
+      if (await file.exists()) await file.delete();
+      await _writeError(
+        request.response,
+        HttpStatus.badRequest,
+        'The upload could not be staged: $error',
+      );
+      return;
+    }
+
+    _approvedTickets.remove(ticket);
+    _requests.remove(item.id);
+    _transfers[item.ticket] = _RelayTransfer(
+      id: item.ticket,
+      recipientId: item.recipientId,
+      fileName: item.fileName,
+      originalSize: item.originalSize,
+      transferSize: item.transferSize,
+      compressed: item.compressed,
+      senderName: item.senderName,
+      file: file,
+      createdAt: DateTime.now(),
+    );
+    await _writeJson(request.response, {'received': true});
+  }
+
+  Future<void> _handleInbox(HttpRequest request) async {
+    final deviceId = request.uri.queryParameters['deviceId'];
+    if (deviceId == null || !_clients.containsKey(deviceId)) {
+      await _writeError(
+        request.response,
+        HttpStatus.badRequest,
+        'A connected device ID is required.',
+      );
+      return;
+    }
+    final inbox = _transfers.values
+        .where((item) => item.recipientId == deviceId)
+        .map(
+          (item) => {
+            'id': item.id,
+            'fileName': item.fileName,
+            'originalSize': item.originalSize,
+            'transferSize': item.transferSize,
+            'compressed': item.compressed,
+            'senderName': item.senderName,
+          },
+        )
+        .toList();
+    await _writeJson(request.response, {'transfers': inbox});
+  }
+
+  Future<void> _handleDownload(HttpRequest request) async {
+    final id = request.uri.queryParameters['id'];
+    final deviceId = request.uri.queryParameters['deviceId'];
+    final transfer = id == null ? null : _transfers[id];
+    if (transfer == null ||
+        transfer.recipientId != deviceId ||
+        !await transfer.file.exists()) {
+      await _writeError(
+        request.response,
+        HttpStatus.notFound,
+        'The relayed file is no longer available.',
+      );
+      return;
+    }
+    request.response
+      ..statusCode = HttpStatus.ok
+      ..contentLength = transfer.transferSize
+      ..headers.contentType = ContentType.binary;
+    await request.response.addStream(transfer.file.openRead());
+    await request.response.close();
+  }
+
+  Future<void> _handleFinish(HttpRequest request) async {
+    final body = await _readJson(request);
+    if (body == null) return;
+    final id = body['id'];
+    final deviceId = body['deviceId'];
+    final transfer = id is String ? _transfers[id] : null;
+    if (transfer == null || transfer.recipientId != deviceId) {
+      await _writeError(
+        request.response,
+        HttpStatus.notFound,
+        'The relayed transfer is no longer available.',
+      );
+      return;
+    }
+    _transfers.remove(id);
+    await _deleteTransferFile(transfer);
+    await _writeJson(request.response, {'finished': true});
+  }
+
+  Future<Map<String, dynamic>?> _readJson(HttpRequest request) async {
+    if (request.contentLength > _maxMetadataBytes) {
+      await _writeError(
+        request.response,
+        HttpStatus.requestEntityTooLarge,
+        'The request metadata is too large.',
+      );
+      return null;
+    }
+    try {
+      final decoded = jsonDecode(await utf8.decoder.bind(request).join());
+      if (decoded is Map<String, dynamic>) return decoded;
+    } on FormatException {
+      await _writeError(
+        request.response,
+        HttpStatus.badRequest,
+        'The request metadata is invalid.',
+      );
+      return null;
+    }
+    await _writeError(
+      request.response,
+      HttpStatus.badRequest,
+      'The request metadata must be an object.',
+    );
+    return null;
+  }
+
+  Future<void> _writeJson(HttpResponse response, Object value) async {
+    response
+      ..statusCode = HttpStatus.ok
+      ..headers.contentType = ContentType.json;
+    response.write(jsonEncode(value));
+    await response.close();
+  }
+
+  Future<void> _writeError(
+    HttpResponse response,
+    int statusCode,
+    String message,
+  ) async {
+    response
+      ..statusCode = statusCode
+      ..headers.contentType = ContentType.text;
+    response.write(message);
+    await response.close();
+  }
+
+  void _cleanupExpired() {
+    final now = DateTime.now();
+    _clients.removeWhere(
+      (_, client) => now.difference(client.lastSeen) > _clientTimeout,
+    );
+    for (final item in _requests.values.toList()) {
+      if (!item.expiresAt.isBefore(now)) continue;
+      _requests.remove(item.id);
+      if (!item.decision.isCompleted) item.decision.complete(false);
+    }
+    for (final entry in _approvedTickets.entries.toList()) {
+      if (!entry.value.expiresAt.isBefore(now)) continue;
+      _approvedTickets.remove(entry.key);
+    }
+    for (final transfer in _transfers.values.toList()) {
+      if (now.difference(transfer.createdAt) <= _transferTimeout) continue;
+      _transfers.remove(transfer.id);
+      unawaited(_deleteTransferFile(transfer));
+    }
+    _publishClients();
+  }
+
+  void _publishClients() {
+    if (_clientsController.isClosed) return;
+    final clients =
+        _clients.values
+            .map(
+              (client) => ServerClient(
+                id: client.id,
+                name: client.name,
+                address: client.address,
+                port: client.port,
+                connectedAt: client.lastSeen,
+              ),
+            )
+            .toList()
+          ..sort(
+            (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+          );
+    _clientsController.add(List.unmodifiable(clients));
+  }
+
+  Future<void> _deleteTransferFile(_RelayTransfer transfer) async {
+    if (await transfer.file.exists()) await transfer.file.delete();
+  }
+
+  bool _isPrivateAddress(InternetAddress? address) {
+    if (address == null) return false;
+    if (address.isLoopback || address.isLinkLocal) return true;
+    if (address.type != InternetAddressType.IPv4) return false;
+    final bytes = address.rawAddress;
+    return bytes[0] == 10 ||
+        (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
+        (bytes[0] == 192 && bytes[1] == 168);
+  }
+
+  Future<void> dispose() async {
+    await stop();
+    await _clientsController.close();
+  }
+
+  static String _randomHex(int byteCount) {
+    final random = Random.secure();
+    return List<int>.generate(
+      byteCount,
+      (_) => random.nextInt(256),
+    ).map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+  }
+}
+
+class _ConnectedClient {
+  const _ConnectedClient({
+    required this.id,
+    required this.name,
+    required this.address,
+    required this.port,
+    required this.token,
+    required this.lastSeen,
+  });
+
+  final String id;
+  final String name;
+  final String address;
+  final int port;
+  final String token;
+  final DateTime lastSeen;
+}
+
+class _PendingRequest {
+  _PendingRequest({
+    required this.id,
+    required this.ticket,
+    required this.senderId,
+    required this.senderName,
+    required this.recipientId,
+    required this.fileName,
+    required this.originalSize,
+    required this.transferSize,
+    required this.compressed,
+    required this.expiresAt,
+  });
+
+  final String id;
+  final String ticket;
+  final String senderId;
+  final String senderName;
+  final String recipientId;
+  final String fileName;
+  final int originalSize;
+  final int transferSize;
+  final bool compressed;
+  final DateTime expiresAt;
+  final Completer<bool> decision = Completer<bool>();
+  bool approved = false;
+}
+
+class _RelayTransfer {
+  const _RelayTransfer({
+    required this.id,
+    required this.recipientId,
+    required this.fileName,
+    required this.originalSize,
+    required this.transferSize,
+    required this.compressed,
+    required this.senderName,
+    required this.file,
+    required this.createdAt,
+  });
+
+  final String id;
+  final String recipientId;
+  final String fileName;
+  final int originalSize;
+  final int transferSize;
+  final bool compressed;
+  final String senderName;
+  final File file;
+  final DateTime createdAt;
+}

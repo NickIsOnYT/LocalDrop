@@ -1,0 +1,1005 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+
+import 'nearby_device.dart';
+
+class LocalShareService {
+  LocalShareService({
+    required this.deviceName,
+    required this.onIncomingTransfer,
+    required this.onTransferReceived,
+    required this.saveDirectory,
+  }) : _deviceId = _randomHex(16),
+       _token = _randomHex(24);
+
+  static const int _discoveryPort = 45822;
+  static const int _transferPort = 45821;
+  static const Duration _deviceTimeout = Duration(seconds: 12);
+  static const MethodChannel _platformChannel = MethodChannel(
+    'localdrop/platform',
+  );
+
+  final String deviceName;
+  final Future<bool> Function(IncomingTransfer transfer) onIncomingTransfer;
+  final void Function(ReceivedFile file) onTransferReceived;
+  final String? Function() saveDirectory;
+  final String _deviceId;
+  final String _token;
+  final HttpClient _httpClient = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 10);
+  final Map<String, NearbyDevice> _knownDevices = {};
+  final Map<String, NearbyDevice> _serverDevices = {};
+  final Map<String, _PendingUpload> _pendingUploads = {};
+  final Set<String> _activeServerRequests = {};
+  final Set<String> _activeRelayTransfers = {};
+  final Set<String> _completedRelayTransfers = {};
+  final StreamController<List<NearbyDevice>> _devicesController =
+      StreamController<List<NearbyDevice>>.broadcast();
+
+  HttpServer? _server;
+  RawDatagramSocket? _discoverySocket;
+  Timer? _beaconTimer;
+  Timer? _cleanupTimer;
+  Timer? _serverTimer;
+  ServerPreset? _serverPreset;
+  bool _serverEnabled = false;
+  bool _serverPollInProgress = false;
+  String _serverMode = 'discovery';
+  bool _disposed = false;
+  String? _lastError;
+  String? _serverError;
+
+  Stream<List<NearbyDevice>> get devices => _devicesController.stream;
+  String? get lastError => _lastError;
+  String? get serverError => _serverError;
+  bool get isRunning => _server != null && _discoverySocket != null;
+
+  Future<void> start() async {
+    if (isRunning) return;
+
+    try {
+      _server = await HttpServer.bind(InternetAddress.anyIPv4, _transferPort);
+      _server!.listen(
+        _handleRequest,
+        onError: (Object error, StackTrace stackTrace) {
+          _setError(error);
+        },
+      );
+      _discoverySocket = await RawDatagramSocket.bind(
+        InternetAddress.anyIPv4,
+        _discoveryPort,
+        reuseAddress: true,
+      );
+      _discoverySocket!
+        ..broadcastEnabled = true
+        ..listen(
+          _handleSocketEvent,
+          onError: (Object error, StackTrace stackTrace) {
+            _setError(error);
+          },
+        );
+
+      _lastError = null;
+      _beaconTimer = Timer.periodic(
+        const Duration(seconds: 2),
+        (_) => _broadcastPresence(),
+      );
+      _cleanupTimer = Timer.periodic(
+        const Duration(seconds: 3),
+        (_) => _removeStaleDevices(),
+      );
+      _broadcastPresence();
+    } catch (error) {
+      await _closeNetworkResources();
+      _setError(error);
+      rethrow;
+    }
+  }
+
+  void configureServer({required bool enabled, ServerPreset? preset}) {
+    _serverTimer?.cancel();
+    _serverTimer = null;
+    _serverPreset = preset;
+    _serverEnabled = enabled && preset != null;
+    _serverDevices.clear();
+    _serverError = null;
+    _publishDevices();
+    if (!_serverEnabled) return;
+
+    unawaited(_pollServer());
+    _serverTimer = Timer.periodic(
+      const Duration(seconds: 3),
+      (_) => unawaited(_pollServer()),
+    );
+  }
+
+  Future<void> sendFile(
+    File file,
+    NearbyDevice device, {
+    bool compress = false,
+  }) async {
+    final currentDevice = device.serverPresetId == null
+        ? device
+        : _serverDevices[device.id];
+    if (currentDevice == null) {
+      throw const HttpException(
+        'The selected server device is no longer connected.',
+      );
+    }
+    if (!await file.exists()) {
+      throw FileSystemException(
+        'The selected file no longer exists.',
+        file.path,
+      );
+    }
+
+    final size = await file.length();
+    File? compressedFile;
+    try {
+      final File transferFile;
+      if (compress) {
+        final temporary = await getTemporaryDirectory();
+        compressedFile = File(
+          '${temporary.path}${Platform.pathSeparator}localdrop-${_randomHex(16)}.gz',
+        );
+        await file
+            .openRead()
+            .transform(gzip.encoder)
+            .pipe(compressedFile.openWrite());
+        transferFile = compressedFile;
+      } else {
+        transferFile = file;
+      }
+
+      await _sendPreparedFile(
+        file: file,
+        transferFile: transferFile,
+        device: currentDevice,
+        originalSize: size,
+        transferSize: await transferFile.length(),
+        compressed: compress,
+      );
+    } finally {
+      if (compressedFile != null && await compressedFile.exists()) {
+        await compressedFile.delete();
+      }
+    }
+  }
+
+  Future<void> _sendPreparedFile({
+    required File file,
+    required File transferFile,
+    required NearbyDevice device,
+    required int originalSize,
+    required int transferSize,
+    required bool compressed,
+  }) async {
+    final fileName = file.uri.pathSegments.last;
+    if (device.isRelay) {
+      await _sendViaRelay(
+        fileName: fileName,
+        transferFile: transferFile,
+        device: device,
+        originalSize: originalSize,
+        transferSize: transferSize,
+        compressed: compressed,
+      );
+      return;
+    }
+
+    final server = Uri(scheme: 'http', host: device.address, port: device.port);
+    final approvalUri = server.resolve('/api/request');
+    final approvalRequest = await _httpClient
+        .postUrl(approvalUri)
+        .timeout(const Duration(seconds: 15));
+    approvalRequest
+      ..headers.set('X-LocalDrop-Token', device.token)
+      ..headers.set('X-LocalDrop-File-Name', Uri.encodeComponent(fileName))
+      ..headers.set('X-LocalDrop-File-Size', '$originalSize')
+      ..headers.set('X-LocalDrop-Transfer-Size', '$transferSize')
+      ..headers.set('X-LocalDrop-Compressed', '$compressed')
+      ..contentLength = 0;
+
+    final approval = await approvalRequest.close().timeout(
+      const Duration(hours: 12),
+    );
+    final ticket = await _responseBody(approval);
+    if (approval.statusCode != HttpStatus.ok || ticket.isEmpty) {
+      throw HttpException(
+        ticket.isEmpty
+            ? 'The recipient declined or could not approve the transfer.'
+            : ticket,
+        uri: approvalUri,
+      );
+    }
+
+    final uploadUri = server.resolve('/api/upload');
+    final uploadRequest = await _httpClient
+        .postUrl(uploadUri)
+        .timeout(const Duration(seconds: 15));
+    uploadRequest
+      ..headers.set('X-LocalDrop-Token', device.token)
+      ..headers.set('X-LocalDrop-Ticket', ticket)
+      ..contentLength = transferSize;
+    await uploadRequest.addStream(transferFile.openRead());
+
+    final upload = await uploadRequest.close().timeout(
+      const Duration(hours: 12),
+    );
+    final message = await _responseBody(upload);
+    if (upload.statusCode != HttpStatus.ok) {
+      throw HttpException(
+        message.isEmpty ? 'The recipient could not save the file.' : message,
+        uri: uploadUri,
+      );
+    }
+  }
+
+  Future<void> _sendViaRelay({
+    required String fileName,
+    required File transferFile,
+    required NearbyDevice device,
+    required int originalSize,
+    required int transferSize,
+    required bool compressed,
+  }) async {
+    final preset = _serverPreset;
+    final recipientId = device.serverDeviceId;
+    if (!_serverEnabled ||
+        preset == null ||
+        recipientId == null ||
+        device.serverPresetId != preset.id) {
+      throw const HttpException('The selected server is no longer active.');
+    }
+
+    final approvalUri = _serverUri(preset, '/api/server/request');
+    final approval = await _serverRequest(
+      preset,
+      'POST',
+      '/api/server/request',
+      jsonBody: {
+        'senderId': _deviceId,
+        'recipientId': recipientId,
+        'fileName': fileName,
+        'originalSize': originalSize,
+        'transferSize': transferSize,
+        'compressed': compressed,
+      },
+    ).timeout(const Duration(hours: 12));
+    final approvalBody = await _responseBody(approval);
+    if (approval.statusCode != HttpStatus.ok) {
+      throw HttpException(
+        approvalBody.isEmpty
+            ? 'The recipient did not approve the transfer.'
+            : approvalBody,
+        uri: approvalUri,
+      );
+    }
+
+    final decoded = jsonDecode(approvalBody);
+    final ticket = decoded is Map<String, dynamic> ? decoded['ticket'] : null;
+    if (ticket is! String || ticket.isEmpty) {
+      throw const FormatException(
+        'The server returned an invalid upload ticket.',
+      );
+    }
+
+    final uploadPath = Uri(
+      path: '/api/server/upload',
+      queryParameters: {'ticket': ticket, 'senderId': _deviceId},
+    ).toString();
+    final upload = await _serverRequest(
+      preset,
+      'POST',
+      uploadPath,
+      bodyStream: transferFile.openRead(),
+      contentLength: transferSize,
+    );
+    final uploadBody = await _responseBody(upload);
+    if (upload.statusCode != HttpStatus.ok) {
+      throw HttpException(
+        uploadBody.isEmpty
+            ? 'The server could not relay the file.'
+            : uploadBody,
+        uri: _serverUri(preset, uploadPath),
+      );
+    }
+  }
+
+  Future<HttpClientResponse> _serverRequest(
+    ServerPreset preset,
+    String method,
+    String path, {
+    Object? jsonBody,
+    Stream<List<int>>? bodyStream,
+    int? contentLength,
+  }) async {
+    final uri = _serverUri(preset, path);
+    final request = method == 'GET'
+        ? await _httpClient.getUrl(uri)
+        : await _httpClient.postUrl(uri);
+    request.headers.set('X-LocalDrop-Key', preset.accessKey);
+    if (jsonBody != null) {
+      final bytes = utf8.encode(jsonEncode(jsonBody));
+      request
+        ..headers.contentType = ContentType.json
+        ..contentLength = bytes.length
+        ..add(bytes);
+    } else if (bodyStream != null) {
+      if (contentLength == null || contentLength < 0) {
+        throw ArgumentError.value(contentLength, 'contentLength');
+      }
+      request.contentLength = contentLength;
+      await request.addStream(bodyStream);
+    }
+    return request.close().timeout(const Duration(hours: 12));
+  }
+
+  Uri _serverUri(ServerPreset preset, String value) {
+    final path = Uri.parse(value);
+    return Uri(
+      scheme: preset.useTls ? 'https' : 'http',
+      host: preset.address,
+      port: preset.port,
+      path: path.path.startsWith('/') ? path.path.substring(1) : path.path,
+      query: path.hasQuery ? path.query : null,
+    );
+  }
+
+  Future<String> _responseBody(HttpClientResponse response) =>
+      utf8.decoder.bind(response).join();
+
+  Future<void> _pollServer() async {
+    final preset = _serverPreset;
+    if (!_serverEnabled ||
+        preset == null ||
+        _serverPollInProgress ||
+        _disposed) {
+      return;
+    }
+    _serverPollInProgress = true;
+    try {
+      final response = await _serverRequest(
+        preset,
+        'POST',
+        '/api/server/heartbeat',
+        jsonBody: {
+          'id': _deviceId,
+          'name': deviceName,
+          'port': _transferPort,
+          'token': _token,
+        },
+      ).timeout(const Duration(seconds: 15));
+      final body = await _responseBody(response);
+      if (response.statusCode != HttpStatus.ok) {
+        throw HttpException(
+          body.isEmpty ? 'The server rejected this device.' : body,
+          uri: _serverUri(preset, '/api/server/heartbeat'),
+        );
+      }
+
+      final decoded = jsonDecode(body);
+      if (decoded is! Map<String, dynamic> ||
+          (decoded['mode'] != 'relay' && decoded['mode'] != 'discovery') ||
+          decoded['clients'] is! List) {
+        throw const FormatException(
+          'The server returned an invalid device list.',
+        );
+      }
+      _serverMode = decoded['mode'] as String;
+      _serverDevices.clear();
+      for (final item in decoded['clients'] as List<Object?>) {
+        if (item is! Map<String, dynamic>) continue;
+        final id = item['id'];
+        final name = item['name'];
+        final address = item['address'];
+        final port = item['port'];
+        final token = item['token'];
+        if (id is! String ||
+            id.isEmpty ||
+            name is! String ||
+            name.isEmpty ||
+            address is! String ||
+            address.isEmpty ||
+            port is! int ||
+            port < 1 ||
+            port > 65535 ||
+            token is! String ||
+            token.isEmpty) {
+          continue;
+        }
+        final namespacedId = 'server:${preset.id}:$id';
+        _serverDevices[namespacedId] = NearbyDevice(
+          id: namespacedId,
+          name: name,
+          address: address,
+          port: port,
+          token: token,
+          lastSeen: DateTime.now(),
+          serverPresetId: preset.id,
+          serverDeviceId: id,
+          serverAddress: preset.address,
+          serverPort: preset.port,
+          serverAccessKey: preset.accessKey,
+          serverUsesTls: preset.useTls,
+          isRelay: _serverMode == 'relay',
+        );
+      }
+      _serverError = null;
+      _publishDevices();
+      if (_serverMode == 'relay') {
+        unawaited(_pollServerRequests(preset));
+        unawaited(_pollRelayInbox(preset));
+      }
+    } on Exception catch (error) {
+      if (_serverPreset?.id == preset.id && _serverEnabled) {
+        _serverDevices.clear();
+        _serverError = error.toString();
+        _publishDevices();
+      }
+    } finally {
+      _serverPollInProgress = false;
+    }
+  }
+
+  Future<void> _pollServerRequests(ServerPreset preset) async {
+    try {
+      final path = Uri(
+        path: '/api/server/requests',
+        queryParameters: {'deviceId': _deviceId},
+      ).toString();
+      final response = await _serverRequest(preset, 'GET', path);
+      final body = await _responseBody(response);
+      if (response.statusCode != HttpStatus.ok) {
+        throw HttpException(body.isEmpty ? 'Could not load requests.' : body);
+      }
+      final decoded = jsonDecode(body);
+      if (decoded is! Map<String, dynamic> || decoded['requests'] is! List) {
+        throw const FormatException('The server returned invalid requests.');
+      }
+      for (final request in decoded['requests'] as List<Object?>) {
+        if (request is! Map<String, dynamic>) continue;
+        final id = request['id'];
+        final senderId = request['senderId'];
+        final senderName = request['senderName'];
+        final fileName = request['fileName'];
+        final size = request['originalSize'];
+        if (id is! String ||
+            senderId is! String ||
+            senderName is! String ||
+            fileName is! String ||
+            size is! int ||
+            !_activeServerRequests.add(id)) {
+          continue;
+        }
+        unawaited(
+          _respondToServerRequest(
+            preset,
+            id: id,
+            senderId: senderId,
+            senderName: senderName,
+            fileName: fileName,
+            size: size,
+          ),
+        );
+      }
+    } on Exception catch (error) {
+      _setServerError(error);
+    }
+  }
+
+  Future<void> _respondToServerRequest(
+    ServerPreset preset, {
+    required String id,
+    required String senderId,
+    required String senderName,
+    required String fileName,
+    required int size,
+  }) async {
+    try {
+      final accepted = await onIncomingTransfer(
+        IncomingTransfer(
+          fileName: fileName,
+          size: size,
+          senderAddress: senderName,
+        ),
+      );
+      final response = await _serverRequest(
+        preset,
+        'POST',
+        '/api/server/decision',
+        jsonBody: {'id': id, 'deviceId': _deviceId, 'accept': accepted},
+      );
+      if (response.statusCode != HttpStatus.ok) {
+        throw HttpException(await _responseBody(response));
+      }
+    } on Exception catch (error) {
+      _setServerError(error);
+    } finally {
+      _activeServerRequests.remove(id);
+    }
+  }
+
+  Future<void> _pollRelayInbox(ServerPreset preset) async {
+    try {
+      final path = Uri(
+        path: '/api/server/inbox',
+        queryParameters: {'deviceId': _deviceId},
+      ).toString();
+      final response = await _serverRequest(preset, 'GET', path);
+      final body = await _responseBody(response);
+      if (response.statusCode != HttpStatus.ok) {
+        throw HttpException(
+          body.isEmpty ? 'Could not load the relay inbox.' : body,
+        );
+      }
+      final decoded = jsonDecode(body);
+      if (decoded is! Map<String, dynamic> || decoded['transfers'] is! List) {
+        throw const FormatException('The server returned an invalid inbox.');
+      }
+      for (final transfer in decoded['transfers'] as List<Object?>) {
+        if (transfer is! Map<String, dynamic>) continue;
+        final id = transfer['id'];
+        if (id is! String ||
+            _completedRelayTransfers.contains(id) ||
+            !_activeRelayTransfers.add(id)) {
+          continue;
+        }
+        unawaited(_receiveRelayTransfer(preset, transfer));
+      }
+    } on Exception catch (error) {
+      _setServerError(error);
+    }
+  }
+
+  Future<void> _receiveRelayTransfer(
+    ServerPreset preset,
+    Map<String, dynamic> transfer,
+  ) async {
+    final id = transfer['id'];
+    final fileName = transfer['fileName'];
+    final originalSize = transfer['originalSize'];
+    final transferSize = transfer['transferSize'];
+    final compressed = transfer['compressed'];
+    final senderName = transfer['senderName'];
+    if (id is! String ||
+        fileName is! String ||
+        originalSize is! int ||
+        transferSize is! int ||
+        compressed is! bool ||
+        senderName is! String) {
+      _setServerError(
+        const FormatException('The relay transfer metadata is invalid.'),
+      );
+      if (id is String) _activeRelayTransfers.remove(id);
+      return;
+    }
+
+    try {
+      final path = Uri(
+        path: '/api/server/download',
+        queryParameters: {'id': id, 'deviceId': _deviceId},
+      ).toString();
+      final response = await _serverRequest(preset, 'GET', path);
+      if (response.statusCode != HttpStatus.ok ||
+          response.contentLength != transferSize) {
+        final body = await _responseBody(response);
+        throw HttpException(
+          body.isEmpty
+              ? 'The server could not download the relayed file.'
+              : body,
+        );
+      }
+      await _saveIncomingStream(
+        incoming: compressed ? gzip.decoder.bind(response) : response,
+        fileName: fileName,
+        originalSize: originalSize,
+      );
+      _completedRelayTransfers.add(id);
+      final finish = await _serverRequest(
+        preset,
+        'POST',
+        '/api/server/finish',
+        jsonBody: {'id': id, 'deviceId': _deviceId},
+      );
+      if (finish.statusCode != HttpStatus.ok) {
+        throw HttpException(await _responseBody(finish));
+      }
+    } on Exception catch (error) {
+      _setServerError(error);
+    } finally {
+      _activeRelayTransfers.remove(id);
+    }
+  }
+
+  void _setServerError(Object error) {
+    _serverError = error.toString();
+    _publishDevices();
+  }
+
+  void _handleSocketEvent(RawSocketEvent event) {
+    if (event != RawSocketEvent.read) return;
+
+    final socket = _discoverySocket;
+    if (socket == null) return;
+    Datagram? datagram;
+    while ((datagram = socket.receive()) != null) {
+      _handleDatagram(datagram!);
+    }
+  }
+
+  void _handleDatagram(Datagram datagram) {
+    try {
+      final decoded = jsonDecode(utf8.decode(datagram.data));
+      if (decoded is! Map<String, dynamic> ||
+          decoded['protocol'] != 1 ||
+          decoded['id'] == _deviceId) {
+        return;
+      }
+
+      final id = decoded['id'];
+      final name = decoded['name'];
+      final port = decoded['port'];
+      final token = decoded['token'];
+      if (id is! String ||
+          id.isEmpty ||
+          name is! String ||
+          name.isEmpty ||
+          port is! int ||
+          port < 1 ||
+          port > 65535 ||
+          token is! String ||
+          token.isEmpty ||
+          datagram.address.type != InternetAddressType.IPv4) {
+        return;
+      }
+
+      _knownDevices[id] = NearbyDevice(
+        id: id,
+        name: name,
+        address: datagram.address.address,
+        port: port,
+        token: token,
+        lastSeen: DateTime.now(),
+      );
+      _publishDevices();
+    } on FormatException {
+      return;
+    }
+  }
+
+  void _broadcastPresence() {
+    final socket = _discoverySocket;
+    if (socket == null) return;
+
+    final payload = utf8.encode(
+      jsonEncode({
+        'protocol': 1,
+        'id': _deviceId,
+        'name': deviceName,
+        'port': _transferPort,
+        'token': _token,
+      }),
+    );
+    try {
+      socket.send(payload, InternetAddress('255.255.255.255'), _discoveryPort);
+    } on SocketException catch (error) {
+      _setError(error);
+    }
+  }
+
+  void _removeStaleDevices() {
+    final cutoff = DateTime.now().subtract(_deviceTimeout);
+    _knownDevices.removeWhere((_, device) => device.lastSeen.isBefore(cutoff));
+    _pendingUploads.removeWhere(
+      (_, upload) => upload.expiresAt.isBefore(DateTime.now()),
+    );
+    _publishDevices();
+  }
+
+  void _publishDevices() {
+    if (_devicesController.isClosed) return;
+    final devices = [..._knownDevices.values, ..._serverDevices.values]
+      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    _devicesController.add(List.unmodifiable(devices));
+  }
+
+  Future<void> _handleRequest(HttpRequest request) async {
+    final response = request.response;
+    if (request.method != 'POST') {
+      response.statusCode = HttpStatus.notFound;
+      await response.close();
+      return;
+    }
+
+    if (request.headers.value('X-LocalDrop-Token') != _token) {
+      response.statusCode = HttpStatus.forbidden;
+      response.write('This transfer is not authorized.');
+      await response.close();
+      return;
+    }
+
+    switch (request.uri.path) {
+      case '/api/request':
+        await _handleApprovalRequest(request);
+        return;
+      case '/api/upload':
+        await _handleUploadRequest(request);
+        return;
+      default:
+        response.statusCode = HttpStatus.notFound;
+        await response.close();
+        return;
+    }
+  }
+
+  Future<void> _handleApprovalRequest(HttpRequest request) async {
+    final response = request.response;
+    if (request.contentLength != 0) {
+      response.statusCode = HttpStatus.badRequest;
+      response.write('An approval request must not contain file data.');
+      await response.close();
+      return;
+    }
+
+    final sizeValue = request.headers.value('X-LocalDrop-File-Size');
+    final size = sizeValue == null ? null : int.tryParse(sizeValue);
+    if (size == null || size < 0) {
+      response.statusCode = HttpStatus.badRequest;
+      response.write('A valid file size is required.');
+      await response.close();
+      return;
+    }
+
+    final transferSizeValue = request.headers.value(
+      'X-LocalDrop-Transfer-Size',
+    );
+    final transferSize = transferSizeValue == null
+        ? null
+        : int.tryParse(transferSizeValue);
+    final compressedValue = request.headers.value('X-LocalDrop-Compressed');
+    if (transferSize == null ||
+        transferSize < 0 ||
+        (compressedValue != 'true' && compressedValue != 'false')) {
+      response.statusCode = HttpStatus.badRequest;
+      response.write('The transfer metadata is invalid.');
+      await response.close();
+      return;
+    }
+
+    final encodedName = request.headers.value('X-LocalDrop-File-Name');
+    if (encodedName == null) {
+      response.statusCode = HttpStatus.badRequest;
+      response.write('A file name is required.');
+      await response.close();
+      return;
+    }
+
+    late final String fileName;
+    try {
+      fileName = safeIncomingFileName(Uri.decodeComponent(encodedName));
+    } on FormatException {
+      response.statusCode = HttpStatus.badRequest;
+      response.write('The file name is invalid.');
+      await response.close();
+      return;
+    }
+
+    final transfer = IncomingTransfer(
+      fileName: fileName,
+      size: size,
+      senderAddress:
+          request.connectionInfo?.remoteAddress.address ?? 'Unknown device',
+    );
+    late final bool accepted;
+    try {
+      accepted = await onIncomingTransfer(transfer);
+    } catch (error) {
+      response.statusCode = HttpStatus.internalServerError;
+      response.write('Could not present the transfer request: $error');
+      await response.close();
+      return;
+    }
+    if (!accepted) {
+      response.statusCode = HttpStatus.forbidden;
+      response.write('The recipient declined this transfer.');
+      await response.close();
+      return;
+    }
+
+    final ticket = _randomHex(24);
+    _pendingUploads[ticket] = _PendingUpload(
+      fileName: fileName,
+      originalSize: size,
+      transferSize: transferSize,
+      compressed: compressedValue == 'true',
+      senderAddress:
+          request.connectionInfo?.remoteAddress.address ?? 'Unknown device',
+      expiresAt: DateTime.now().add(const Duration(minutes: 10)),
+    );
+    response.statusCode = HttpStatus.ok;
+    response.write(ticket);
+    await response.close();
+  }
+
+  Future<void> _handleUploadRequest(HttpRequest request) async {
+    final response = request.response;
+    final ticket = request.headers.value('X-LocalDrop-Ticket');
+    final upload = ticket == null ? null : _pendingUploads[ticket];
+    if (ticket == null ||
+        upload == null ||
+        upload.expiresAt.isBefore(DateTime.now())) {
+      response.statusCode = HttpStatus.forbidden;
+      response.write('This transfer has not been approved or has expired.');
+      await response.close();
+      return;
+    }
+
+    final senderAddress =
+        request.connectionInfo?.remoteAddress.address ?? 'Unknown device';
+    if (senderAddress != upload.senderAddress ||
+        request.contentLength != upload.transferSize) {
+      response.statusCode = HttpStatus.badRequest;
+      response.write('The transfer does not match the approved request.');
+      await response.close();
+      return;
+    }
+    _pendingUploads.remove(ticket);
+
+    try {
+      await _saveIncomingStream(
+        incoming: upload.compressed ? gzip.decoder.bind(request) : request,
+        fileName: upload.fileName,
+        originalSize: upload.originalSize,
+      );
+      response.statusCode = HttpStatus.ok;
+      response.write('File received.');
+      await response.close();
+      return;
+    } catch (error) {
+      response.statusCode = HttpStatus.internalServerError;
+      response.write('The file could not be saved: $error');
+    }
+    await response.close();
+  }
+
+  Future<String> _saveIncomingStream({
+    required Stream<List<int>> incoming,
+    required String fileName,
+    required int originalSize,
+  }) async {
+    final safeName = safeIncomingFileName(fileName);
+    final destination = saveDirectory();
+    final isAndroidTree = destination?.startsWith('content://') ?? false;
+    final stagingDirectory = isAndroidTree
+        ? await getTemporaryDirectory()
+        : null;
+    File? outputFile;
+    IOSink? sink;
+    var savedPath = '';
+    try {
+      outputFile = await _createOutputFile(
+        safeName,
+        destination: stagingDirectory?.path ?? destination,
+      );
+      sink = outputFile.openWrite();
+      var receivedBytes = 0;
+      await for (final chunk in incoming) {
+        receivedBytes += chunk.length;
+        if (receivedBytes > originalSize) {
+          throw const FormatException(
+            'The received file exceeds its approved size.',
+          );
+        }
+        sink.add(chunk);
+      }
+      if (receivedBytes != originalSize) {
+        throw const FormatException('The transfer ended unexpectedly.');
+      }
+      await sink.flush();
+      await sink.close();
+      savedPath = outputFile.path;
+      if (isAndroidTree) {
+        savedPath =
+            await _platformChannel.invokeMethod<String>('saveFileToTree', {
+              'treeUri': destination,
+              'sourcePath': outputFile.path,
+              'fileName': safeName,
+            }) ??
+            (throw const FileSystemException(
+              'Android did not return the saved file location.',
+            ));
+        await outputFile.delete();
+      }
+    } catch (error) {
+      try {
+        await sink?.close();
+      } on FileSystemException {
+        _setError('Could not close the incomplete file ${outputFile?.path}.');
+      }
+      if (outputFile != null && await outputFile.exists()) {
+        await outputFile.delete();
+      }
+      rethrow;
+    }
+
+    onTransferReceived(ReceivedFile(fileName: safeName, path: savedPath));
+    return savedPath;
+  }
+
+  Future<File> _createOutputFile(String fileName, {String? destination}) async {
+    final defaultPath =
+        destination ??
+        '${(await getApplicationDocumentsDirectory()).path}'
+            '${Platform.pathSeparator}LocalDrop Received';
+    final directory = Directory(defaultPath);
+    await directory.create(recursive: true);
+
+    final dot = fileName.lastIndexOf('.');
+    final stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+    final extension = dot > 0 ? fileName.substring(dot) : '';
+    var file = File('${directory.path}${Platform.pathSeparator}$fileName');
+    for (var suffix = 1; await file.exists(); suffix++) {
+      file = File(
+        '${directory.path}${Platform.pathSeparator}$stem ($suffix)$extension',
+      );
+    }
+    return file;
+  }
+
+  void _setError(Object error) {
+    _lastError = error.toString();
+  }
+
+  Future<void> _closeNetworkResources() async {
+    _beaconTimer?.cancel();
+    _cleanupTimer?.cancel();
+    _beaconTimer = null;
+    _cleanupTimer = null;
+    _discoverySocket?.close();
+    _discoverySocket = null;
+    await _server?.close(force: true);
+    _server = null;
+  }
+
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    _serverTimer?.cancel();
+    _serverTimer = null;
+    await _closeNetworkResources();
+    _httpClient.close(force: true);
+    await _devicesController.close();
+  }
+
+  static String _randomHex(int byteCount) {
+    final random = Random.secure();
+    return List<int>.generate(
+      byteCount,
+      (_) => random.nextInt(256),
+    ).map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+  }
+}
+
+class _PendingUpload {
+  const _PendingUpload({
+    required this.fileName,
+    required this.originalSize,
+    required this.transferSize,
+    required this.compressed,
+    required this.senderAddress,
+    required this.expiresAt,
+  });
+
+  final String fileName;
+  final int originalSize;
+  final int transferSize;
+  final bool compressed;
+  final String senderAddress;
+  final DateTime expiresAt;
+}
