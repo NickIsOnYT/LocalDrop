@@ -6,21 +6,27 @@ same local network. It does not require an account or an external server.
 ## Features
 
 - Discovers open LocalDrop devices on the local network.
+- Reuses the running window instead of opening a second copy.
+- Lets you retry local discovery if it could not start.
 - Lets you select one recipient for each send.
 - Adds files through the file picker or Windows drag and drop.
 - Requests approval on the receiving device before saving each file.
 - Offers an optional unattended mode that accepts incoming transfers without prompts.
+- Shows a progress bar while files are being sent.
+- Sends a notification when a file is sent or received.
+- Lets you rename your device as it appears to nearby devices.
 - Compresses outgoing files on request.
 - Lets you choose a destination folder for received files.
-- Can continue in the Windows tray or Android foreground service.
+- Can continue in the Windows tray or Android with unrestricted battery access.
 - Supports saved optional server presets for discovery or relayed transfers.
 - Uses a dark, compact interface.
 
 Compression is off by default. Received files are restored before saving.
-Background mode is off by default. Windows hides to the system tray; Android
-uses an ongoing foreground-service notification while background mode is on.
-Windows can also be configured to open at sign-in, optionally starting hidden
-in the tray.
+Background mode is off by default. On Windows, LocalDrop hides to the system
+tray. On Android, background mode asks for unrestricted battery access so
+LocalDrop can keep running without a persistent notification. Windows can also
+be configured to open at sign-in, optionally starting hidden in the tray.
+Notifications require the notification permission on Android 13 and later.
 
 Transfers use plain HTTP on the local network. Use LocalDrop only on a network
 you trust. By default, the receiving device must have the app open and approve

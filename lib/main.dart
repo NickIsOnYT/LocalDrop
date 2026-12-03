@@ -6,12 +6,18 @@ import 'package:window_manager/window_manager.dart';
 
 import 'src/app_theme.dart';
 import 'src/home_screen.dart';
+import 'src/single_instance.dart';
+import 'src/transfer_notifications.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (!kIsWeb && Platform.isWindows) {
     await windowManager.ensureInitialized();
+    if (!await SingleInstance.acquire()) {
+      exit(0);
+    }
   }
+  await TransferNotifications.initialize();
   runApp(const LocalDropApp());
 }
 

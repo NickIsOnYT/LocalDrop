@@ -14,6 +14,8 @@ import 'package:window_manager/window_manager.dart' as window;
 
 import 'local_share_service.dart';
 import 'nearby_device.dart';
+import 'single_instance.dart';
+import 'transfer_notifications.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -33,9 +35,12 @@ class _HomeScreenState extends State<HomeScreen>
       TextEditingController();
   final TextEditingController _serverPortController = TextEditingController();
   final TextEditingController _serverKeyController = TextEditingController();
+  final TextEditingController _deviceNameController = TextEditingController(
+    text: _defaultDeviceName,
+  );
   final List<File> _pendingFiles = [];
   late final LocalShareService _service = LocalShareService(
-    deviceName: _localDeviceName,
+    deviceName: _deviceName,
     onIncomingTransfer: _confirmIncomingTransfer,
     onTransferReceived: _showReceivedMessage,
     saveDirectory: () => _saveDirectory,
@@ -46,6 +51,8 @@ class _HomeScreenState extends State<HomeScreen>
   String? _serviceError;
   String? _settingsError;
   String? _sendingFile;
+  TransferProgress? _transferProgress;
+  String _deviceName = _defaultDeviceName;
   bool _isHovering = false;
   bool _unattendedTransfers = false;
   bool _compressBeforeSending = false;
@@ -57,12 +64,28 @@ class _HomeScreenState extends State<HomeScreen>
   List<ServerPreset> _serverPresets = [];
   String? _activeServerPresetId;
   String? _editingServerPresetId;
+  StreamSubscription<void>? _activationSubscription;
 
-  String get _localDeviceName {
-    if (Platform.isWindows && Platform.localHostname.isNotEmpty) {
+  static String get _defaultDeviceName {
+    if (!kIsWeb && Platform.isWindows && Platform.localHostname.isNotEmpty) {
       return Platform.localHostname;
     }
-    return Platform.isAndroid ? 'Android device' : 'Computer';
+    return !kIsWeb && Platform.isAndroid ? 'Android device' : 'Computer';
+  }
+
+  Future<String> _platformDefaultDeviceName() async {
+    if (!kIsWeb && Platform.isAndroid) {
+      try {
+        final name = await _platformChannel.invokeMethod<String>(
+          'getDeviceName',
+        );
+        if (name != null && name.trim().isNotEmpty) return name.trim();
+      } on Object {
+        // Fall back to a generic name if the platform call is unavailable.
+      }
+      return 'Android device';
+    }
+    return _defaultDeviceName;
   }
 
   @override
@@ -71,6 +94,14 @@ class _HomeScreenState extends State<HomeScreen>
     if (!kIsWeb && Platform.isWindows) {
       tray.trayManager.addListener(this);
       window.windowManager.addListener(this);
+      _activationSubscription = SingleInstance.activations.listen(
+        (_) => unawaited(_showWindow()),
+      );
+      if (SingleInstance.takePendingActivation()) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(_showWindow());
+        });
+      }
     }
     unawaited(_initialize());
   }
@@ -79,6 +110,7 @@ class _HomeScreenState extends State<HomeScreen>
     await _loadSettings();
     await _startService();
     _service.configureServer(enabled: _useServer, preset: _activeServerPreset);
+    unawaited(TransferNotifications.ensurePermission());
   }
 
   Future<File> _settingsFile() async {
@@ -103,6 +135,10 @@ class _HomeScreenState extends State<HomeScreen>
         _runInBackground = settings['runInBackground'] == true;
         _startOnStartup = settings['startOnStartup'] == true;
         _startInTray = settings['startInTray'] == true;
+        final deviceName = settings['deviceName'];
+        _deviceName = deviceName is String && deviceName.trim().isNotEmpty
+            ? deviceName.trim()
+            : await _platformDefaultDeviceName();
         final saveDirectory = settings['saveDirectory'];
         _saveDirectory = saveDirectory is String ? saveDirectory : null;
         final presets = settings['serverPresets'];
@@ -120,12 +156,15 @@ class _HomeScreenState extends State<HomeScreen>
         _useServer =
             settings['useServer'] == true && _activeServerPreset != null;
         _loadServerPresetFields(_activeServerPreset);
+      } else {
+        _deviceName = await _platformDefaultDeviceName();
       }
     } on FileSystemException catch (error) {
       _settingsError = 'Could not load settings: $error';
     } on FormatException catch (error) {
       _settingsError = 'Could not load settings: $error';
     }
+    _deviceNameController.text = _deviceName;
     if (mounted) setState(() {});
     if (!kIsWeb && Platform.isWindows) {
       await _syncStartupRegistration();
@@ -143,6 +182,7 @@ class _HomeScreenState extends State<HomeScreen>
       final file = await _settingsFile();
       await file.writeAsString(
         jsonEncode({
+          'deviceName': _deviceName,
           'unattendedTransfers': _unattendedTransfers,
           'compressBeforeSending': _compressBeforeSending,
           'runInBackground': _runInBackground,
@@ -173,6 +213,20 @@ class _HomeScreenState extends State<HomeScreen>
   Future<void> _setCompression(bool enabled) async {
     setState(() => _compressBeforeSending = enabled);
     await _saveSettings();
+  }
+
+  Future<void> _applyDeviceName() async {
+    final name = _deviceNameController.text.trim();
+    if (name.isEmpty) {
+      _showMessage('Enter a device name.');
+      return;
+    }
+    if (name == _deviceName) return;
+    setState(() => _deviceName = name);
+    _deviceNameController.text = name;
+    _service.setDeviceName(name);
+    await _saveSettings();
+    _showMessage('Device name updated to $name.');
   }
 
   ServerPreset? get _activeServerPreset {
@@ -478,9 +532,22 @@ class _HomeScreenState extends State<HomeScreen>
           await tray.trayManager.destroy();
         }
       } else if (!kIsWeb && Platform.isAndroid) {
-        await _platformChannel.invokeMethod<void>('setBackgroundEnabled', {
-          'enabled': enabled,
-        });
+        final exempt = await _platformChannel.invokeMethod<bool>(
+          'setBackgroundEnabled',
+          {'enabled': enabled},
+        );
+        if (enabled && exempt != true) {
+          if (!mounted) return;
+          setState(() {
+            _runInBackground = false;
+            _settingsError = null;
+          });
+          _showMessage(
+            'Allow LocalDrop to use unrestricted battery so it can keep '
+            'running in the background without a persistent notification.',
+          );
+          return;
+        }
       }
 
       if (!mounted) return;
@@ -603,6 +670,12 @@ class _HomeScreenState extends State<HomeScreen>
     if (mounted) setState(() {});
   }
 
+  Future<void> _retryService() async {
+    if (!mounted) return;
+    setState(() => _serviceError = null);
+    await _startService();
+  }
+
   Future<bool> _confirmIncomingTransfer(IncomingTransfer transfer) async {
     if (!mounted) return false;
     if (_unattendedTransfers) return true;
@@ -643,6 +716,12 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   void _showReceivedMessage(ReceivedFile file) {
+    unawaited(
+      TransferNotifications.show(
+        title: 'File received',
+        body: '${file.fileName} was saved.',
+      ),
+    );
     if (!mounted) return;
     ScaffoldMessenger.of(context)
         .showSnackBar(SnackBar(content: Text('Received ${file.fileName}')));
@@ -687,27 +766,54 @@ class _HomeScreenState extends State<HomeScreen>
     var sentCount = 0;
     while (_pendingFiles.isNotEmpty && mounted) {
       final file = _pendingFiles.first;
-      setState(() => _sendingFile = file.uri.pathSegments.last);
+      final fileName = file.uri.pathSegments.last;
+      setState(() {
+        _sendingFile = fileName;
+        _transferProgress = const TransferProgress(
+          phase: TransferPhase.preparing,
+        );
+      });
       try {
         await _service.sendFile(
           file,
           recipient,
           compress: _compressBeforeSending,
+          onProgress: (progress) {
+            if (!mounted) return;
+            setState(() => _transferProgress = progress);
+          },
         );
       } catch (error) {
-        _showMessage('Could not send ${file.uri.pathSegments.last}: $error');
+        if (mounted) {
+          setState(() {
+            _sendingFile = null;
+            _transferProgress = null;
+          });
+        }
+        _showMessage('Could not send $fileName: $error');
         break;
       }
 
       sentCount++;
+      unawaited(
+        TransferNotifications.show(
+          title: 'File sent',
+          body: '$fileName was sent to ${recipient.name}.',
+        ),
+      );
+      if (!mounted) return;
       setState(() {
         _pendingFiles.remove(file);
         _sendingFile = null;
+        _transferProgress = null;
       });
     }
 
     if (mounted) {
-      setState(() => _sendingFile = null);
+      setState(() {
+        _sendingFile = null;
+        _transferProgress = null;
+      });
       if (sentCount > 0) {
         _showMessage('Sent $sentCount ${sentCount == 1 ? 'file' : 'files'}');
       }
@@ -762,6 +868,31 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                   ],
                 ),
+                const SizedBox(height: 18),
+                const Text('Device name'),
+                const SizedBox(height: 6),
+                TextField(
+                  controller: _deviceNameController,
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) async {
+                    await _applyDeviceName();
+                    if (context.mounted) setDialogState(() {});
+                  },
+                  decoration: const InputDecoration(
+                    helperText: 'Shown to nearby devices.',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: OutlinedButton(
+                    onPressed: () async {
+                      await _applyDeviceName();
+                      if (context.mounted) setDialogState(() {});
+                    },
+                    child: const Text('Update name'),
+                  ),
+                ),
                 const Divider(height: 28),
                 SwitchListTile.adaptive(
                   contentPadding: EdgeInsets.zero,
@@ -785,6 +916,12 @@ class _HomeScreenState extends State<HomeScreen>
                   SwitchListTile.adaptive(
                     contentPadding: EdgeInsets.zero,
                     title: const Text('Run in background'),
+                    subtitle: !kIsWeb && Platform.isAndroid
+                        ? const Text(
+                            'Requests unrestricted battery use instead of a '
+                            'persistent notification.',
+                          )
+                        : null,
                     value: _runInBackground,
                     onChanged: (enabled) async {
                       await _setBackground(enabled);
@@ -842,10 +979,12 @@ class _HomeScreenState extends State<HomeScreen>
       tray.trayManager.removeListener(this);
       window.windowManager.removeListener(this);
     }
+    _activationSubscription?.cancel();
     _serverLabelController.dispose();
     _serverAddressController.dispose();
     _serverPortController.dispose();
     _serverKeyController.dispose();
+    _deviceNameController.dispose();
     unawaited(_service.dispose());
     super.dispose();
   }
@@ -976,6 +1115,13 @@ class _HomeScreenState extends State<HomeScreen>
             ),
           ),
         ],
+        if (_sendingFile != null) ...[
+          const SizedBox(height: 16),
+          _TransferProgressCard(
+            fileName: _sendingFile!,
+            progress: _transferProgress,
+          ),
+        ],
         const SizedBox(height: 16),
         SizedBox(
           height: 50,
@@ -1070,6 +1216,8 @@ class _HomeScreenState extends State<HomeScreen>
           _MessageCard(
             icon: Icons.wifi_off_rounded,
             message: 'Could not start local discovery: $_serviceError',
+            actionLabel: 'Try again',
+            onAction: _retryService,
           ),
         if (_service.serverError != null)
           _MessageCard(
@@ -1155,6 +1303,77 @@ class _SectionHeading extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [Text(title, style: Theme.of(context).textTheme.titleLarge)],
+    );
+  }
+}
+
+class _TransferProgressCard extends StatelessWidget {
+  const _TransferProgressCard({required this.fileName, required this.progress});
+
+  final String fileName;
+  final TransferProgress? progress;
+
+  @override
+  Widget build(BuildContext context) {
+    final current = progress;
+    final phase = current?.phase ?? TransferPhase.preparing;
+    final fraction = current?.fraction;
+    final percent = fraction == null ? null : (fraction * 100).round();
+    final status = switch (phase) {
+      TransferPhase.preparing => 'Preparing…',
+      TransferPhase.compressing => 'Compressing…',
+      TransferPhase.awaitingApproval => 'Waiting for approval…',
+      TransferPhase.sending =>
+        percent == null ? 'Sending…' : 'Sending… $percent%',
+    };
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1A1D20),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFF303438)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                Icons.upload_file_outlined,
+                size: 20,
+                color: Color(0xFFB7E27A),
+              ),
+              const SizedBox(width: 11),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      fileName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      status,
+                      style: const TextStyle(
+                        color: Color(0xFFADB3B7),
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: LinearProgressIndicator(value: fraction, minHeight: 7),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -1292,13 +1511,21 @@ class _DeviceTile extends StatelessWidget {
 }
 
 class _MessageCard extends StatelessWidget {
-  const _MessageCard({required this.icon, required this.message});
+  const _MessageCard({
+    required this.icon,
+    required this.message,
+    this.actionLabel,
+    this.onAction,
+  });
 
   final IconData icon;
   final String message;
+  final String? actionLabel;
+  final VoidCallback? onAction;
 
   @override
   Widget build(BuildContext context) {
+    final hasAction = actionLabel != null && onAction != null;
     return Container(
       padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
@@ -1306,21 +1533,33 @@ class _MessageCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(14),
         border: Border.all(color: const Color(0xFF303438)),
       ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Icon(icon, size: 20, color: const Color(0xFFADB3B7)),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Text(
-              message,
-              style: const TextStyle(
-                color: Color(0xFFADB3B7),
-                fontSize: 13,
-                height: 1.5,
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(icon, size: 20, color: const Color(0xFFADB3B7)),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  message,
+                  style: const TextStyle(
+                    color: Color(0xFFADB3B7),
+                    fontSize: 13,
+                    height: 1.5,
+                  ),
+                ),
               ),
-            ),
+            ],
           ),
+          if (hasAction) ...[
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(onPressed: onAction, child: Text(actionLabel!)),
+            ),
+          ],
         ],
       ),
     );

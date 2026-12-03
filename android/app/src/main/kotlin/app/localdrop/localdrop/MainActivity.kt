@@ -2,12 +2,18 @@ package app.localdrop.localdrop
 
 import android.Manifest
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.DocumentsContract
+import android.provider.Settings
 import android.webkit.MimeTypeMap
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -19,9 +25,14 @@ class MainActivity : FlutterActivity() {
     private val channelName = "localdrop/platform"
     private val folderPickerRequest = 4401
     private val notificationPermissionRequest = 4402
+    private val batteryOptimizationRequest = 4403
+    private val notificationChannelId = "localdrop_transfers"
     private val fileExecutor = Executors.newSingleThreadExecutor()
     private var folderPickerResult: MethodChannel.Result? = null
-    private var backgroundToggleResult: MethodChannel.Result? = null
+    private var batteryOptimizationResult: MethodChannel.Result? = null
+    private var notificationPermissionResult: MethodChannel.Result? = null
+    private var notificationPermissionRequested = false
+    private val pendingNotifications = mutableListOf<Pair<String, String>>()
     private var platformChannel: MethodChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -36,6 +47,9 @@ class MainActivity : FlutterActivity() {
                         call.argument<Boolean>("enabled") ?: false,
                         result
                     )
+                    "getDeviceName" -> result.success(deviceName())
+                    "ensureNotificationPermission" -> ensureNotificationPermission(result)
+                    "showNotification" -> showNotification(call, result)
                     "pickSaveDirectory" -> pickSaveDirectory(result)
                     "saveFileToTree" -> saveFileToTree(call, result)
                     else -> result.notImplemented()
@@ -46,37 +60,142 @@ class MainActivity : FlutterActivity() {
 
     private fun setBackgroundEnabled(enabled: Boolean, result: MethodChannel.Result) {
         if (!enabled) {
-            stopService(Intent(this, BackgroundPresenceService::class.java))
-            result.success(null)
+            result.success(false)
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            result.success(true)
             return
         }
 
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            backgroundToggleResult = result
-            requestPermissions(
-                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                notificationPermissionRequest
+        val powerManager = getSystemService(PowerManager::class.java)
+        if (powerManager.isIgnoringBatteryOptimizations(packageName)) {
+            result.success(true)
+            return
+        }
+        if (batteryOptimizationResult != null) {
+            result.error(
+                "background_busy",
+                "A battery settings prompt is already open.",
+                null
             )
             return
         }
 
-        startBackgroundPresence(result)
+        batteryOptimizationResult = result
+        val request = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:$packageName")
+        )
+        try {
+            startActivityForResult(request, batteryOptimizationRequest)
+        } catch (error: Exception) {
+            try {
+                startActivityForResult(
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                    batteryOptimizationRequest
+                )
+            } catch (fallbackError: Exception) {
+                batteryOptimizationResult = null
+                result.error("background_settings_failed", fallbackError.message, null)
+            }
+        }
     }
 
-    private fun startBackgroundPresence(result: MethodChannel.Result) {
-        try {
-            val intent = Intent(this, BackgroundPresenceService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(intent)
-            } else {
-                startService(intent)
-            }
-            result.success(null)
-        } catch (error: Exception) {
-            result.error("background_start_failed", error.message, null)
+    private fun deviceName(): String {
+        val model = Build.MODEL?.trim().orEmpty()
+        return if (model.isEmpty()) "Android device" else model
+    }
+
+    private fun hasNotificationPermission(): Boolean {
+        return Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (hasNotificationPermission() || notificationPermissionRequested) return
+        if (Build.VERSION.SDK_INT < 33) return
+        notificationPermissionRequested = true
+        requestPermissions(
+            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+            notificationPermissionRequest
+        )
+    }
+
+    private fun ensureNotificationPermission(result: MethodChannel.Result) {
+        if (hasNotificationPermission()) {
+            result.success(true)
+            return
+        }
+        if (notificationPermissionRequested || notificationPermissionResult != null) {
+            result.success(false)
+            return
+        }
+        notificationPermissionResult = result
+        requestNotificationPermissionIfNeeded()
+    }
+
+    private fun showNotification(
+        call: io.flutter.plugin.common.MethodCall,
+        result: MethodChannel.Result
+    ) {
+        val title = call.argument<String>("title")?.trim().orEmpty()
+            .ifEmpty { "LocalDrop" }
+        val body = call.argument<String>("body")?.trim().orEmpty()
+        if (!hasNotificationPermission()) {
+            pendingNotifications.add(title to body)
+            requestNotificationPermissionIfNeeded()
+            result.success(false)
+            return
+        }
+        postNotification(title, body)
+        result.success(true)
+    }
+
+    private fun postNotification(title: String, body: String) {
+        ensureNotificationChannel()
+        val openApp = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, notificationChannelId)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        val notification = builder
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(Notification.BigTextStyle().bigText(body))
+            .setAutoCancel(true)
+            .setContentIntent(openApp)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(
+            (System.currentTimeMillis() % Int.MAX_VALUE).toInt(),
+            notification
+        )
+    }
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(NotificationManager::class.java)
+        if (manager.getNotificationChannel(notificationChannelId) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    notificationChannelId,
+                    "File transfers",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "Notifications for sent and received files"
+                }
+            )
         }
     }
 
@@ -191,6 +310,16 @@ class MainActivity : FlutterActivity() {
     @Deprecated("Deprecated in Android")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == batteryOptimizationRequest) {
+            val result = batteryOptimizationResult
+            batteryOptimizationResult = null
+            val powerManager = getSystemService(PowerManager::class.java)
+            result?.success(
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+                    powerManager.isIgnoringBatteryOptimizations(packageName)
+            )
+            return
+        }
         if (requestCode != folderPickerRequest) return
 
         val result = folderPickerResult
@@ -222,16 +351,19 @@ class MainActivity : FlutterActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != notificationPermissionRequest) return
 
-        val result = backgroundToggleResult
-        backgroundToggleResult = null
-        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            if (result != null) startBackgroundPresence(result)
-        } else {
-            result?.error(
-                "notification_permission_denied",
-                "Allow notifications to keep LocalDrop running in the background.",
-                null
-            )
+        val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+        val result = notificationPermissionResult
+        notificationPermissionResult = null
+        notificationPermissionRequested = false
+        result?.success(granted)
+        if (!granted) {
+            pendingNotifications.clear()
+            return
+        }
+        val queued = pendingNotifications.toList()
+        pendingNotifications.clear()
+        for ((title, body) in queued) {
+            postNotification(title, body)
         }
     }
 

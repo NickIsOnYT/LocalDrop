@@ -8,13 +8,30 @@ import 'package:path_provider/path_provider.dart';
 
 import 'nearby_device.dart';
 
+enum TransferPhase { preparing, compressing, awaitingApproval, sending }
+
+class TransferProgress {
+  const TransferProgress({required this.phase, this.sent = 0, this.total = 0});
+
+  final TransferPhase phase;
+  final int sent;
+  final int total;
+
+  double? get fraction {
+    if (phase != TransferPhase.sending) return null;
+    if (total <= 0) return 1;
+    return (sent / total).clamp(0, 1).toDouble();
+  }
+}
+
 class LocalShareService {
   LocalShareService({
-    required this.deviceName,
+    required String deviceName,
     required this.onIncomingTransfer,
     required this.onTransferReceived,
     required this.saveDirectory,
-  }) : _deviceId = _randomHex(16),
+  }) : _deviceName = deviceName, // ignore: prefer_initializing_formals
+       _deviceId = _randomHex(16),
        _token = _randomHex(24);
 
   static const int _discoveryPort = 45822;
@@ -24,7 +41,16 @@ class LocalShareService {
     'localdrop/platform',
   );
 
-  final String deviceName;
+  String _deviceName;
+  String get deviceName => _deviceName;
+
+  void setDeviceName(String name) {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty || trimmed == _deviceName) return;
+    _deviceName = trimmed;
+    _broadcastPresence();
+  }
+
   final Future<bool> Function(IncomingTransfer transfer) onIncomingTransfer;
   final void Function(ReceivedFile file) onTransferReceived;
   final String? Function() saveDirectory;
@@ -122,6 +148,7 @@ class LocalShareService {
     File file,
     NearbyDevice device, {
     bool compress = false,
+    void Function(TransferProgress progress)? onProgress,
   }) async {
     final currentDevice = device.serverPresetId == null
         ? device
@@ -138,11 +165,15 @@ class LocalShareService {
       );
     }
 
+    onProgress?.call(const TransferProgress(phase: TransferPhase.preparing));
     final size = await file.length();
     File? compressedFile;
     try {
       final File transferFile;
       if (compress) {
+        onProgress?.call(
+          const TransferProgress(phase: TransferPhase.compressing),
+        );
         final temporary = await getTemporaryDirectory();
         compressedFile = File(
           '${temporary.path}${Platform.pathSeparator}localdrop-${_randomHex(16)}.gz',
@@ -163,6 +194,7 @@ class LocalShareService {
         originalSize: size,
         transferSize: await transferFile.length(),
         compressed: compress,
+        onProgress: onProgress,
       );
     } finally {
       if (compressedFile != null && await compressedFile.exists()) {
@@ -178,6 +210,7 @@ class LocalShareService {
     required int originalSize,
     required int transferSize,
     required bool compressed,
+    required void Function(TransferProgress progress)? onProgress,
   }) async {
     final fileName = file.uri.pathSegments.last;
     if (device.isRelay) {
@@ -188,10 +221,14 @@ class LocalShareService {
         originalSize: originalSize,
         transferSize: transferSize,
         compressed: compressed,
+        onProgress: onProgress,
       );
       return;
     }
 
+    onProgress?.call(
+      const TransferProgress(phase: TransferPhase.awaitingApproval),
+    );
     final server = Uri(scheme: 'http', host: device.address, port: device.port);
     final approvalUri = server.resolve('/api/request');
     final approvalRequest = await _httpClient
@@ -226,7 +263,9 @@ class LocalShareService {
       ..headers.set('X-LocalDrop-Token', device.token)
       ..headers.set('X-LocalDrop-Ticket', ticket)
       ..contentLength = transferSize;
-    await uploadRequest.addStream(transferFile.openRead());
+    await uploadRequest.addStream(
+      _reportProgress(transferFile.openRead(), transferSize, onProgress),
+    );
 
     final upload = await uploadRequest.close().timeout(
       const Duration(hours: 12),
@@ -238,6 +277,13 @@ class LocalShareService {
         uri: uploadUri,
       );
     }
+    onProgress?.call(
+      TransferProgress(
+        phase: TransferPhase.sending,
+        sent: transferSize,
+        total: transferSize,
+      ),
+    );
   }
 
   Future<void> _sendViaRelay({
@@ -247,6 +293,7 @@ class LocalShareService {
     required int originalSize,
     required int transferSize,
     required bool compressed,
+    required void Function(TransferProgress progress)? onProgress,
   }) async {
     final preset = _serverPreset;
     final recipientId = device.serverDeviceId;
@@ -257,6 +304,9 @@ class LocalShareService {
       throw const HttpException('The selected server is no longer active.');
     }
 
+    onProgress?.call(
+      const TransferProgress(phase: TransferPhase.awaitingApproval),
+    );
     final approvalUri = _serverUri(preset, '/api/server/request');
     final approval = await _serverRequest(
       preset,
@@ -297,7 +347,11 @@ class LocalShareService {
       preset,
       'POST',
       uploadPath,
-      bodyStream: transferFile.openRead(),
+      bodyStream: _reportProgress(
+        transferFile.openRead(),
+        transferSize,
+        onProgress,
+      ),
       contentLength: transferSize,
     );
     final uploadBody = await _responseBody(upload);
@@ -308,6 +362,39 @@ class LocalShareService {
             : uploadBody,
         uri: _serverUri(preset, uploadPath),
       );
+    }
+    onProgress?.call(
+      TransferProgress(
+        phase: TransferPhase.sending,
+        sent: transferSize,
+        total: transferSize,
+      ),
+    );
+  }
+
+  Stream<List<int>> _reportProgress(
+    Stream<List<int>> source,
+    int total,
+    void Function(TransferProgress progress)? onProgress,
+  ) async* {
+    if (onProgress == null) {
+      yield* source;
+      return;
+    }
+    var sent = 0;
+    onProgress(
+      TransferProgress(phase: TransferPhase.sending, sent: sent, total: total),
+    );
+    await for (final chunk in source) {
+      sent += chunk.length;
+      onProgress(
+        TransferProgress(
+          phase: TransferPhase.sending,
+          sent: sent,
+          total: total,
+        ),
+      );
+      yield chunk;
     }
   }
 
