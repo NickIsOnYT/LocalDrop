@@ -576,7 +576,7 @@ class _ServerScreenState extends State<ServerScreen>
             const SizedBox(height: 6),
             TextField(
               controller: _portController,
-              enabled: !_isRunning,
+              readOnly: _isRunning,
               keyboardType: TextInputType.number,
               decoration: InputDecoration(
                 suffixIcon: IconButton(
