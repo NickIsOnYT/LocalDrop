@@ -15,6 +15,7 @@ import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.Settings
 import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -22,6 +23,13 @@ import java.io.File
 import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
+    private data class PendingNotification(
+        val title: String,
+        val body: String,
+        val path: String?,
+        val folder: String?
+    )
+
     private val channelName = "localdrop/platform"
     private val folderPickerRequest = 4401
     private val notificationPermissionRequest = 4402
@@ -32,8 +40,19 @@ class MainActivity : FlutterActivity() {
     private var batteryOptimizationResult: MethodChannel.Result? = null
     private var notificationPermissionResult: MethodChannel.Result? = null
     private var notificationPermissionRequested = false
-    private val pendingNotifications = mutableListOf<Pair<String, String>>()
+    private val pendingNotifications = mutableListOf<PendingNotification>()
     private var platformChannel: MethodChannel? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        openNotificationTarget(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        openNotificationTarget(intent)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -143,24 +162,35 @@ class MainActivity : FlutterActivity() {
         val title = call.argument<String>("title")?.trim().orEmpty()
             .ifEmpty { "LocalDrop" }
         val body = call.argument<String>("body")?.trim().orEmpty()
+        val path = call.argument<String>("path")?.takeIf { it.isNotBlank() }
+        val folder = call.argument<String>("folder")?.takeIf { it.isNotBlank() }
         if (!hasNotificationPermission()) {
-            pendingNotifications.add(title to body)
+            pendingNotifications.add(PendingNotification(title, body, path, folder))
             requestNotificationPermissionIfNeeded()
             result.success(false)
             return
         }
-        postNotification(title, body)
+        postNotification(title, body, path, folder)
         result.success(true)
     }
 
-    private fun postNotification(title: String, body: String) {
+    private fun postNotification(
+        title: String,
+        body: String,
+        path: String? = null,
+        folder: String? = null
+    ) {
         ensureNotificationChannel()
+        val notificationId = (System.currentTimeMillis() % Int.MAX_VALUE).toInt()
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (path != null) putExtra("openPath", path)
+            if (folder != null) putExtra("openFolder", folder)
+        }
         val openApp = PendingIntent.getActivity(
             this,
-            0,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
+            notificationId,
+            openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -178,9 +208,86 @@ class MainActivity : FlutterActivity() {
             .setContentIntent(openApp)
             .build()
         getSystemService(NotificationManager::class.java).notify(
-            (System.currentTimeMillis() % Int.MAX_VALUE).toInt(),
+            notificationId,
             notification
         )
+    }
+
+    private fun openNotificationTarget(intent: Intent?) {
+        val path = intent?.getStringExtra("openPath") ?: return
+        intent.removeExtra("openPath")
+        val folder = intent.getStringExtra("openFolder")
+        intent.removeExtra("openFolder")
+        val folderIntent = contentFolderIntent(path, folder)
+        if (folderIntent != null) {
+            try {
+                startActivity(folderIntent)
+                return
+            } catch (_: Exception) {
+                // Fall back to opening the file itself.
+            }
+        }
+        val fileIntent = fileIntent(path) ?: return
+        try {
+            startActivity(fileIntent)
+        } catch (_: Exception) {
+            // There may be no app that can open this file.
+        }
+    }
+
+    private fun contentFolderIntent(path: String, folder: String?): Intent? {
+        if (!path.startsWith("content://")) return null
+        val tree = folder?.takeIf { it.startsWith("content://") } ?: return null
+        return try {
+            val treeUri = Uri.parse(tree)
+            val documentUri = DocumentsContract.buildDocumentUriUsingTree(
+                treeUri,
+                DocumentsContract.getTreeDocumentId(treeUri)
+            )
+            Intent(Intent.ACTION_VIEW)
+                .setDataAndType(
+                    documentUri,
+                    DocumentsContract.Document.MIME_TYPE_DIR
+                )
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun fileIntent(path: String): Intent? {
+        return try {
+            val uri = Uri.parse(path)
+            if (uri.scheme == "content") {
+                val mime = contentResolver.getType(uri) ?: "*/*"
+                return Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, mime)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val file = if (uri.scheme == "file") {
+                File(uri.path ?: path)
+            } else {
+                File(path)
+            }
+            if (!file.exists()) return null
+            val shared = FileProvider.getUriForFile(
+                this,
+                "$packageName.fileprovider",
+                file
+            )
+            val mime = contentResolver.getType(shared) ?: mimeTypeFor(file.name)
+            Intent(Intent.ACTION_VIEW)
+                .setDataAndType(shared, mime)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun mimeTypeFor(fileName: String): String {
+        val extension = fileName.substringAfterLast('.', "").lowercase()
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
+            ?: "*/*"
     }
 
     private fun ensureNotificationChannel() {
@@ -362,8 +469,13 @@ class MainActivity : FlutterActivity() {
         }
         val queued = pendingNotifications.toList()
         pendingNotifications.clear()
-        for ((title, body) in queued) {
-            postNotification(title, body)
+        for (notification in queued) {
+            postNotification(
+                notification.title,
+                notification.body,
+                notification.path,
+                notification.folder
+            )
         }
     }
 

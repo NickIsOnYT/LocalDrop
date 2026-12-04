@@ -38,6 +38,9 @@ class _HomeScreenState extends State<HomeScreen>
   final TextEditingController _deviceNameController = TextEditingController(
     text: _defaultDeviceName,
   );
+  final TextEditingController _transferPortController = TextEditingController(
+    text: '45821',
+  );
   final List<File> _pendingFiles = [];
   late final LocalShareService _service = LocalShareService(
     deviceName: _deviceName,
@@ -59,6 +62,7 @@ class _HomeScreenState extends State<HomeScreen>
   TransferProgress? _receiveProgress;
   TransferCancellation? _receiveCancellation;
   String _deviceName = _defaultDeviceName;
+  int _transferPort = 45821;
   bool _isHovering = false;
   bool _unattendedTransfers = false;
   bool _compressBeforeSending = false;
@@ -114,6 +118,9 @@ class _HomeScreenState extends State<HomeScreen>
 
   Future<void> _initialize() async {
     await _loadSettings();
+    // The service can be constructed during the first build, before settings
+    // finish loading, so push the saved name in explicitly.
+    _service.setDeviceName(_deviceName);
     await _startService();
     _service.configureServer(enabled: _useServer, preset: _activeServerPreset);
     unawaited(TransferNotifications.ensurePermission());
@@ -145,6 +152,11 @@ class _HomeScreenState extends State<HomeScreen>
         _deviceName = deviceName is String && deviceName.trim().isNotEmpty
             ? deviceName.trim()
             : await _platformDefaultDeviceName();
+        final transferPort = settings['transferPort'];
+        _transferPort =
+            transferPort is int && transferPort >= 1 && transferPort <= 65535
+            ? transferPort
+            : 45821;
         final saveDirectory = settings['saveDirectory'];
         _saveDirectory = saveDirectory is String ? saveDirectory : null;
         final presets = settings['serverPresets'];
@@ -171,6 +183,7 @@ class _HomeScreenState extends State<HomeScreen>
       _settingsError = 'Could not load settings: $error';
     }
     _deviceNameController.text = _deviceName;
+    _transferPortController.text = _transferPort.toString();
     if (mounted) setState(() {});
     if (!kIsWeb && Platform.isWindows) {
       await _syncStartupRegistration();
@@ -189,6 +202,7 @@ class _HomeScreenState extends State<HomeScreen>
       await file.writeAsString(
         jsonEncode({
           'deviceName': _deviceName,
+          'transferPort': _transferPort,
           'unattendedTransfers': _unattendedTransfers,
           'compressBeforeSending': _compressBeforeSending,
           'runInBackground': _runInBackground,
@@ -233,6 +247,35 @@ class _HomeScreenState extends State<HomeScreen>
     _service.setDeviceName(name);
     await _saveSettings();
     _showMessage('Device name updated to $name.');
+  }
+
+  Future<void> _applyTransferPort() async {
+    final parsed = int.tryParse(_transferPortController.text.trim());
+    if (parsed == null || parsed < 1 || parsed > 65535) {
+      _showMessage('Enter a port between 1 and 65535.');
+      return;
+    }
+    if (parsed == _transferPort && _service.isRunning) return;
+
+    setState(() => _transferPort = parsed);
+    _transferPortController.text = parsed.toString();
+    try {
+      await _service.setTransferPort(parsed);
+      if (!_service.isRunning) {
+        await _startService();
+      }
+      await _saveSettings();
+      final actual = _service.transferPort;
+      _showMessage(
+        actual == parsed
+            ? 'Transfer port set to $actual.'
+            : 'Port $parsed is busy; using $actual instead.',
+      );
+    } on Exception catch (error) {
+      if (!mounted) return;
+      setState(() => _serviceError = 'Could not use port $parsed: $error');
+      _showMessage('Could not change the transfer port: $error');
+    }
   }
 
   ServerPreset? get _activeServerPreset {
@@ -626,6 +669,9 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   void onWindowClose() {
     if (_runInBackground) {
+      // Keep advertising right away so hidden windows do not look offline
+      // while the interval beacon catches up.
+      _service.refreshPresence();
       unawaited(window.windowManager.hide());
     } else {
       unawaited(window.windowManager.destroy());
@@ -657,6 +703,7 @@ class _HomeScreenState extends State<HomeScreen>
   Future<void> _showWindow() async {
     await window.windowManager.show();
     await window.windowManager.focus();
+    _service.refreshPresence();
   }
 
   Future<void> _exitApplication() async {
@@ -667,7 +714,8 @@ class _HomeScreenState extends State<HomeScreen>
 
   Future<void> _startService() async {
     try {
-      await _service.start();
+      await _service.start(port: _transferPort);
+      _serviceError = null;
     } on SocketException catch (error) {
       _serviceError = error.message;
     } catch (error) {
@@ -700,7 +748,8 @@ class _HomeScreenState extends State<HomeScreen>
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  '${_formatBytes(transfer.size)} · ${transfer.senderAddress}',
+                  '${_formatBytes(transfer.size)} · '
+                  '${transfer.senderName ?? transfer.senderAddress}',
                 ),
                 const SizedBox(height: 12),
                 const Text('Save this file to LocalDrop Received?'),
@@ -769,6 +818,8 @@ class _HomeScreenState extends State<HomeScreen>
       TransferNotifications.show(
         title: 'File received',
         body: '${file.fileName} was saved.',
+        path: file.path,
+        folder: file.folder,
       ),
     );
     if (!mounted) return;
@@ -957,6 +1008,33 @@ class _HomeScreenState extends State<HomeScreen>
                     child: const Text('Update name'),
                   ),
                 ),
+                const SizedBox(height: 18),
+                const Text('Transfer port'),
+                const SizedBox(height: 6),
+                TextField(
+                  controller: _transferPortController,
+                  keyboardType: TextInputType.number,
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) async {
+                    await _applyTransferPort();
+                    if (context.mounted) setDialogState(() {});
+                  },
+                  decoration: const InputDecoration(
+                    helperText:
+                        'Default 45821. Another free port is chosen when busy.',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: OutlinedButton(
+                    onPressed: () async {
+                      await _applyTransferPort();
+                      if (context.mounted) setDialogState(() {});
+                    },
+                    child: const Text('Update port'),
+                  ),
+                ),
                 const Divider(height: 28),
                 SwitchListTile.adaptive(
                   contentPadding: EdgeInsets.zero,
@@ -1049,6 +1127,7 @@ class _HomeScreenState extends State<HomeScreen>
     _serverPortController.dispose();
     _serverKeyController.dispose();
     _deviceNameController.dispose();
+    _transferPortController.dispose();
     unawaited(_service.dispose());
     super.dispose();
   }
@@ -1119,9 +1198,26 @@ class _HomeScreenState extends State<HomeScreen>
             const SizedBox(width: 12),
           ],
           Expanded(
-            child: Text(
-              'LocalDrop',
-              style: Theme.of(context).textTheme.titleLarge,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'LocalDrop',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '${_deviceName.isEmpty ? 'This device' : _deviceName} · '
+                  'port ${_service.isRunning ? _service.transferPort : _transferPort}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Color(0xFFADB3B7),
+                    fontSize: 12,
+                  ),
+                ),
+              ],
             ),
           ),
           if (!kIsWeb && !Platform.isAndroid) ...[

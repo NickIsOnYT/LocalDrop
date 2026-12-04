@@ -112,18 +112,23 @@ class IncomingTransfer {
     required this.fileName,
     required this.size,
     required this.senderAddress,
+    this.senderName,
   });
 
   final String fileName;
   final int size;
   final String senderAddress;
+  final String? senderName;
 }
 
 class ReceivedFile {
-  const ReceivedFile({required this.fileName, required this.path});
+  const ReceivedFile({required this.fileName, required this.path, this.folder});
 
   final String fileName;
   final String path;
+
+  /// The folder that contains [path], when the platform can report one.
+  final String? folder;
 }
 
 String safeIncomingFileName(String input) {

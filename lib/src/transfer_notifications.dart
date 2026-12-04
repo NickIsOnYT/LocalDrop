@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -40,6 +41,8 @@ class TransferNotifications {
   static Future<void> show({
     required String title,
     required String body,
+    String? path,
+    String? folder,
   }) async {
     if (kIsWeb) return;
     try {
@@ -54,16 +57,42 @@ class TransferNotifications {
           }
         }
         final notification = LocalNotification(title: title, body: body);
+        if (path != null && path.isNotEmpty) {
+          notification.onClick = () => unawaited(_revealInExplorer(path));
+        }
         _lastWindowsNotification = notification;
         await notification.show();
       } else if (Platform.isAndroid) {
         await _channel.invokeMethod<bool>('showNotification', {
           'title': title,
           'body': body,
+          'path': ?path,
+          'folder': ?folder,
         });
       }
     } on Object {
       // Notifications are best-effort and must never break a transfer.
     }
+  }
+}
+
+Future<void> _revealInExplorer(String path) async {
+  try {
+    final file = File(path);
+    if (await file.exists()) {
+      await Process.start('explorer.exe', ['/select,${file.path}']);
+      return;
+    }
+    final directory = Directory(path);
+    if (await directory.exists()) {
+      await Process.start('explorer.exe', [directory.path]);
+      return;
+    }
+    final parent = file.parent;
+    if (await parent.exists()) {
+      await Process.start('explorer.exe', [parent.path]);
+    }
+  } on Object {
+    // Opening the file browser is best-effort.
   }
 }

@@ -102,7 +102,7 @@ class LocalShareService {
        _token = _randomHex(24);
 
   static const int _discoveryPort = 45822;
-  static const int _transferPort = 45821;
+  static const int _defaultTransferPort = 45821;
   static const Duration _deviceTimeout = Duration(seconds: 12);
   static const MethodChannel _platformChannel = MethodChannel(
     'localdrop/platform',
@@ -111,11 +111,32 @@ class LocalShareService {
   String _deviceName;
   String get deviceName => _deviceName;
 
+  int _preferredTransferPort = _defaultTransferPort;
+  int _transferPort = _defaultTransferPort;
+  bool _discoveryRecoveryInProgress = false;
+
+  /// The TCP port the transfer server is actually listening on.
+  int get transferPort => _transferPort;
+
   void setDeviceName(String name) {
     final trimmed = name.trim();
     if (trimmed.isEmpty || trimmed == _deviceName) return;
     _deviceName = trimmed;
     _broadcastPresence();
+    unawaited(_pollServer());
+  }
+
+  /// Changes the transfer port and restarts the listener so it takes effect.
+  Future<void> setTransferPort(int port) async {
+    if (port < 1 || port > 65535 || port == _preferredTransferPort) return;
+    _preferredTransferPort = port;
+    if (!isRunning) return;
+    await restart();
+  }
+
+  Future<void> restart() async {
+    await _closeNetworkResources();
+    await start();
   }
 
   final Future<bool> Function(IncomingTransfer transfer) onIncomingTransfer;
@@ -154,11 +175,25 @@ class LocalShareService {
   String? get serverError => _serverError;
   bool get isRunning => _server != null && _discoverySocket != null;
 
-  Future<void> start() async {
+  Future<void> start({int? port}) async {
     if (isRunning) return;
+    if (port != null && port >= 1 && port <= 65535) {
+      _preferredTransferPort = port;
+    }
 
     try {
-      _server = await HttpServer.bind(InternetAddress.anyIPv4, _transferPort);
+      try {
+        _server = await HttpServer.bind(
+          InternetAddress.anyIPv4,
+          _preferredTransferPort,
+        );
+      } on SocketException {
+        // Another program (or a second copy of this app) may already be using
+        // the preferred port. Let the OS choose one instead of failing to
+        // start discovery and transfers entirely.
+        _server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
+      }
+      _transferPort = _server!.port;
       _server!.listen(
         _handleRequest,
         onError: (Object error, StackTrace stackTrace) {
@@ -194,6 +229,11 @@ class LocalShareService {
       _setError(error);
       rethrow;
     }
+  }
+
+  /// Sends an immediate presence beacon, for example after the window hides.
+  void refreshPresence() {
+    _broadcastPresence();
   }
 
   void configureServer({required bool enabled, ServerPreset? preset}) {
@@ -317,6 +357,7 @@ class LocalShareService {
         .timeout(const Duration(seconds: 15));
     approvalRequest
       ..headers.set('X-LocalDrop-Token', device.token)
+      ..headers.set('X-LocalDrop-Device-Name', Uri.encodeComponent(_deviceName))
       ..headers.set('X-LocalDrop-File-Name', Uri.encodeComponent(fileName))
       ..headers.set('X-LocalDrop-File-Size', '$originalSize')
       ..headers.set('X-LocalDrop-Transfer-Size', '$transferSize')
@@ -711,6 +752,7 @@ class LocalShareService {
           fileName: fileName,
           size: size,
           senderAddress: senderName,
+          senderName: senderName,
         ),
       );
       final response = await _serverRequest(
@@ -905,28 +947,83 @@ class LocalShareService {
         lastSeen: DateTime.now(),
       );
       _publishDevices();
+
+      // Answer direct broadcasts immediately. This keeps a device visible even
+      // if its own beacon timer is delayed while the window is hidden.
+      if (decoded['reply'] != true) {
+        _sendPresenceTo(datagram.address, datagram.port);
+      }
     } on FormatException {
       return;
     }
   }
 
-  void _broadcastPresence() {
-    final socket = _discoverySocket;
-    if (socket == null) return;
-
-    final payload = utf8.encode(
+  List<int> _presencePayload({bool reply = false}) {
+    return utf8.encode(
       jsonEncode({
         'protocol': 1,
         'id': _deviceId,
         'name': deviceName,
         'port': _transferPort,
         'token': _token,
+        if (reply) 'reply': true,
       }),
     );
+  }
+
+  void _broadcastPresence() {
+    final socket = _discoverySocket;
+    if (socket == null) return;
+
     try {
-      socket.send(payload, InternetAddress('255.255.255.255'), _discoveryPort);
+      socket.send(
+        _presencePayload(),
+        InternetAddress('255.255.255.255'),
+        _discoveryPort,
+      );
     } on SocketException catch (error) {
       _setError(error);
+      unawaited(_recoverDiscoverySocket());
+    }
+  }
+
+  void _sendPresenceTo(InternetAddress address, int port) {
+    final socket = _discoverySocket;
+    if (socket == null) return;
+    try {
+      socket.send(_presencePayload(reply: true), address, port);
+    } on SocketException catch (error) {
+      _setError(error);
+      unawaited(_recoverDiscoverySocket());
+    }
+  }
+
+  Future<void> _recoverDiscoverySocket() async {
+    if (_disposed || _discoveryRecoveryInProgress) return;
+    _discoveryRecoveryInProgress = true;
+    try {
+      _discoverySocket?.close();
+      _discoverySocket = null;
+      final socket = await RawDatagramSocket.bind(
+        InternetAddress.anyIPv4,
+        _discoveryPort,
+        reuseAddress: true,
+      );
+      socket
+        ..broadcastEnabled = true
+        ..listen(
+          _handleSocketEvent,
+          onError: (Object error, StackTrace stackTrace) {
+            _setError(error);
+          },
+        );
+      _discoverySocket = socket;
+      _lastError = null;
+      _broadcastPresence();
+    } on SocketException catch (error) {
+      _setError(error);
+    } finally {
+      _discoveryRecoveryInProgress = false;
     }
   }
 
@@ -1027,11 +1124,23 @@ class LocalShareService {
       return;
     }
 
+    final encodedSenderName = request.headers.value('X-LocalDrop-Device-Name');
+    String? senderName;
+    if (encodedSenderName != null) {
+      try {
+        final decoded = Uri.decodeComponent(encodedSenderName).trim();
+        if (decoded.isNotEmpty) senderName = decoded;
+      } on FormatException {
+        // Fall back to showing the sender address.
+      }
+    }
+
     final transfer = IncomingTransfer(
       fileName: fileName,
       size: size,
       senderAddress:
           request.connectionInfo?.remoteAddress.address ?? 'Unknown device',
+      senderName: senderName,
     );
     late final bool accepted;
     try {
@@ -1146,6 +1255,7 @@ class LocalShareService {
     File? outputFile;
     IOSink? sink;
     var savedPath = '';
+    var savedFolder = '';
     try {
       outputFile = await _createOutputFile(
         safeName,
@@ -1183,6 +1293,7 @@ class LocalShareService {
       await sink.flush();
       await sink.close();
       savedPath = outputFile.path;
+      savedFolder = outputFile.parent.path;
       if (isAndroidTree) {
         savedPath =
             await _platformChannel.invokeMethod<String>('saveFileToTree', {
@@ -1193,6 +1304,7 @@ class LocalShareService {
             (throw const FileSystemException(
               'Android did not return the saved file location.',
             ));
+        savedFolder = destination ?? savedFolder;
         await outputFile.delete();
       }
     } catch (error) {
@@ -1207,7 +1319,13 @@ class LocalShareService {
       rethrow;
     }
 
-    onTransferReceived(ReceivedFile(fileName: safeName, path: savedPath));
+    onTransferReceived(
+      ReceivedFile(
+        fileName: safeName,
+        path: savedPath,
+        folder: savedFolder.isEmpty ? null : savedFolder,
+      ),
+    );
     return savedPath;
   }
 

@@ -15,10 +15,12 @@ same local network. It does not require an account or an external server.
 - Shows progress while files are being sent or received.
 - Lets you cancel an active transfer.
 - Sends a notification when a file is sent or received.
-- Lets you rename your device as it appears to nearby devices.
+- Opens the saved file's location when a received-file notification is clicked.
+- Lets you rename your device as it appears to nearby devices and on transfer prompts.
 - Compresses outgoing files on request.
 - Lets you choose a destination folder for received files.
 - Can continue in the Windows tray or Android with unrestricted battery access.
+- Chooses another free transfer port automatically or lets you set one.
 - Supports saved optional server presets for discovery or relayed transfers.
 - Uses a dark, compact interface.
 
@@ -60,7 +62,9 @@ server app in `builds\server-windows-x64`, and the Android installers in
 Launch `builds\windows-x64\LocalDrop-Windows.exe` on Windows.
 Run `builds\server-windows-x64\LocalDrop-Server.exe` to host a server.
 
-Local discovery uses UDP port `45822`; file transfers use TCP port `45821`.
-Both devices need to be on the same network, and network isolation or firewall
-rules must allow those connections.
+Local discovery uses UDP port `45822`; file transfers use TCP port `45821` by
+default. If the transfer port is busy, LocalDrop picks a free port and
+advertises it to nearby devices. You can also set a preferred transfer port in
+Settings. Both devices need to be on the same network, and network isolation or
+firewall rules must allow those connections.
 The server defaults to TCP port `45823`.

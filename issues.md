@@ -1,0 +1,4 @@
+- Even though i updated my device name, it doesn't display my device as that name.
+- When clicking a file recieve notification, open the file's path in the device's file browser.
+- I can't transfer files between my pc and my laptop. The program is likely binding the program to the same port on both devices. (add automatic port detection but also allow users to change the port manually)
+- Sometimes, when closing the program to the tray, it doesn't appear in the nearby devices anymore
