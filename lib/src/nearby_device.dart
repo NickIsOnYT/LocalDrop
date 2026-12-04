@@ -1,3 +1,5 @@
+import 'dart:io';
+
 class NearbyDevice {
   const NearbyDevice({
     required this.id,
@@ -113,12 +115,16 @@ class IncomingTransfer {
     required this.size,
     required this.senderAddress,
     this.senderName,
+    this.relativePath,
   });
 
   final String fileName;
   final int size;
   final String senderAddress;
   final String? senderName;
+
+  /// The sender's relative path, including the shared folder name.
+  final String? relativePath;
 }
 
 class ReceivedFile {
@@ -148,4 +154,23 @@ String safeIncomingFileName(String input) {
   }
 
   return safeName;
+}
+
+/// Turns a sender-provided relative path into a safe local path.
+///
+/// Empty, `.` and `..` segments are dropped so a transfer cannot escape the
+/// selected save folder. Each remaining segment is sanitized like a file name.
+String safeIncomingRelativePath(String input) {
+  final segments = <String>[];
+  for (final raw in input.split(RegExp(r'[/\\]'))) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || trimmed == '.' || trimmed == '..') continue;
+    final safe = safeIncomingFileName(trimmed);
+    if (safe.isEmpty) continue;
+    segments.add(safe);
+    if (segments.length >= 32) break;
+  }
+  if (segments.isEmpty) return safeIncomingFileName(input);
+  final path = segments.join(Platform.pathSeparator);
+  return path.length > 512 ? safeIncomingFileName(segments.last) : path;
 }

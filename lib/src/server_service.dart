@@ -256,6 +256,7 @@ class LocalDropServerService {
             'senderId': item.senderId,
             'senderName': item.senderName,
             'fileName': item.fileName,
+            'relativePath': item.relativePath,
             'originalSize': item.originalSize,
           },
         )
@@ -278,6 +279,7 @@ class LocalDropServerService {
     final senderId = body['senderId'];
     final recipientId = body['recipientId'];
     final fileNameValue = body['fileName'];
+    final relativePath = body['relativePath'];
     final originalSize = body['originalSize'];
     final transferSize = body['transferSize'];
     final compressed = body['compressed'];
@@ -295,7 +297,9 @@ class LocalDropServerService {
         compressed is! bool ||
         fileNameValue is! String ||
         fileNameValue.isEmpty ||
-        fileNameValue.length > 255) {
+        fileNameValue.length > 255 ||
+        (relativePath != null &&
+            (relativePath is! String || relativePath.length > 1024))) {
       await _writeError(
         request.response,
         HttpStatus.badRequest,
@@ -311,6 +315,7 @@ class LocalDropServerService {
       senderName: sender.name,
       recipientId: recipient.id,
       fileName: fileNameValue,
+      relativePath: relativePath is String ? relativePath : null,
       originalSize: originalSize,
       transferSize: transferSize,
       compressed: compressed,
@@ -410,6 +415,7 @@ class LocalDropServerService {
       id: item.ticket,
       recipientId: item.recipientId,
       fileName: item.fileName,
+      relativePath: item.relativePath,
       originalSize: item.originalSize,
       transferSize: item.transferSize,
       compressed: item.compressed,
@@ -436,6 +442,7 @@ class LocalDropServerService {
           (item) => {
             'id': item.id,
             'fileName': item.fileName,
+            'relativePath': item.relativePath,
             'originalSize': item.originalSize,
             'transferSize': item.transferSize,
             'compressed': item.compressed,
@@ -631,6 +638,7 @@ class _PendingRequest {
     required this.senderName,
     required this.recipientId,
     required this.fileName,
+    required this.relativePath,
     required this.originalSize,
     required this.transferSize,
     required this.compressed,
@@ -643,6 +651,7 @@ class _PendingRequest {
   final String senderName;
   final String recipientId;
   final String fileName;
+  final String? relativePath;
   final int originalSize;
   final int transferSize;
   final bool compressed;
@@ -656,6 +665,7 @@ class _RelayTransfer {
     required this.id,
     required this.recipientId,
     required this.fileName,
+    required this.relativePath,
     required this.originalSize,
     required this.transferSize,
     required this.compressed,
@@ -667,6 +677,7 @@ class _RelayTransfer {
   final String id;
   final String recipientId;
   final String fileName;
+  final String? relativePath;
   final int originalSize;
   final int transferSize;
   final bool compressed;

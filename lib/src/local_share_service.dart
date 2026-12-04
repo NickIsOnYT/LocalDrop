@@ -104,6 +104,7 @@ class LocalShareService {
   static const int _discoveryPort = 45822;
   static const int _defaultTransferPort = 45821;
   static const Duration _deviceTimeout = Duration(seconds: 12);
+  static const Duration _approvalTimeout = Duration(minutes: 2);
   static const MethodChannel _platformChannel = MethodChannel(
     'localdrop/platform',
   );
@@ -127,14 +128,18 @@ class LocalShareService {
   }
 
   /// Changes the transfer port and restarts the listener so it takes effect.
+  /// A value of `0` asks the OS for a free port.
   Future<void> setTransferPort(int port) async {
-    if (port < 1 || port > 65535 || port == _preferredTransferPort) return;
+    if (port < 0 || port > 65535 || port == _preferredTransferPort) return;
     _preferredTransferPort = port;
     if (!isRunning) return;
     await restart();
   }
 
-  Future<void> restart() async {
+  Future<void> restart({int? port}) async {
+    if (port != null && port >= 0 && port <= 65535) {
+      _preferredTransferPort = port;
+    }
     await _closeNetworkResources();
     await start();
   }
@@ -177,7 +182,7 @@ class LocalShareService {
 
   Future<void> start({int? port}) async {
     if (isRunning) return;
-    if (port != null && port >= 1 && port <= 65535) {
+    if (port != null && port >= 0 && port <= 65535) {
       _preferredTransferPort = port;
     }
 
@@ -256,6 +261,7 @@ class LocalShareService {
   Future<void> sendFile(
     File file,
     NearbyDevice device, {
+    String? relativePath,
     bool compress = false,
     TransferCancellation? cancellation,
     void Function(TransferProgress progress)? onProgress,
@@ -303,6 +309,7 @@ class LocalShareService {
         file: file,
         transferFile: transferFile,
         device: currentDevice,
+        relativePath: relativePath,
         originalSize: size,
         transferSize: await transferFile.length(),
         compressed: compress,
@@ -325,6 +332,7 @@ class LocalShareService {
     required File file,
     required File transferFile,
     required NearbyDevice device,
+    required String? relativePath,
     required int originalSize,
     required int transferSize,
     required bool compressed,
@@ -335,6 +343,7 @@ class LocalShareService {
     if (device.isRelay) {
       await _sendViaRelay(
         fileName: fileName,
+        relativePath: relativePath,
         transferFile: transferFile,
         device: device,
         originalSize: originalSize,
@@ -363,13 +372,31 @@ class LocalShareService {
       ..headers.set('X-LocalDrop-Transfer-Size', '$transferSize')
       ..headers.set('X-LocalDrop-Compressed', '$compressed')
       ..contentLength = 0;
+    if (relativePath != null && relativePath.isNotEmpty) {
+      approvalRequest.headers.set(
+        'X-LocalDrop-Relative-Path',
+        Uri.encodeComponent(relativePath),
+      );
+    }
 
     void abortApproval() => approvalRequest.abort();
     cancellation?.addListener(abortApproval);
     late final HttpClientResponse approval;
     try {
-      approval = await approvalRequest.close().timeout(
-        const Duration(hours: 12),
+      approval = await _awaitCancellable(
+        approvalRequest.close().timeout(
+          _approvalTimeout,
+          onTimeout: () {
+            approvalRequest.abort();
+            throw HttpException(
+              '${device.name} did not respond to the transfer request. '
+              'Make sure LocalDrop is running on that device and allowed '
+              'through the firewall.',
+              uri: approvalUri,
+            );
+          },
+        ),
+        cancellation,
       );
     } finally {
       cancellation?.removeListener(abortApproval);
@@ -398,15 +425,21 @@ class LocalShareService {
     cancellation?.addListener(abortUpload);
     late final HttpClientResponse upload;
     try {
-      await uploadRequest.addStream(
-        _reportProgress(
-          transferFile.openRead(),
-          transferSize,
-          onProgress,
-          cancellation: cancellation,
+      await _awaitCancellable(
+        uploadRequest.addStream(
+          _reportProgress(
+            transferFile.openRead(),
+            transferSize,
+            onProgress,
+            cancellation: cancellation,
+          ),
         ),
+        cancellation,
       );
-      upload = await uploadRequest.close().timeout(const Duration(hours: 12));
+      upload = await _awaitCancellable(
+        uploadRequest.close().timeout(const Duration(hours: 12)),
+        cancellation,
+      );
     } finally {
       cancellation?.removeListener(abortUpload);
     }
@@ -429,6 +462,7 @@ class LocalShareService {
 
   Future<void> _sendViaRelay({
     required String fileName,
+    required String? relativePath,
     required File transferFile,
     required NearbyDevice device,
     required int originalSize,
@@ -460,6 +494,7 @@ class LocalShareService {
         'senderId': _deviceId,
         'recipientId': recipientId,
         'fileName': fileName,
+        'relativePath': ?relativePath,
         'originalSize': originalSize,
         'transferSize': transferSize,
         'compressed': compressed,
@@ -577,9 +612,12 @@ class LocalShareService {
           throw ArgumentError.value(contentLength, 'contentLength');
         }
         request.contentLength = contentLength;
-        await request.addStream(bodyStream);
+        await _awaitCancellable(request.addStream(bodyStream), cancellation);
       }
-      return await request.close().timeout(const Duration(hours: 12));
+      return await _awaitCancellable(
+        request.close().timeout(const Duration(hours: 12)),
+        cancellation,
+      );
     } finally {
       cancellation?.removeListener(abort);
     }
@@ -598,6 +636,31 @@ class LocalShareService {
 
   Future<String> _responseBody(HttpClientResponse response) =>
       utf8.decoder.bind(response).join();
+
+  /// Completes with [future], but fails as soon as [cancellation] is triggered.
+  ///
+  /// `HttpClientRequest.abort()` usually ends the pending request, but this
+  /// makes cancellation immediate even when the socket does not notice.
+  Future<T> _awaitCancellable<T>(
+    Future<T> future,
+    TransferCancellation? cancellation,
+  ) async {
+    if (cancellation == null) return future;
+    cancellation.throwIfCancelled();
+    final completer = Completer<T>();
+    void onCancel() {
+      if (!completer.isCompleted) {
+        completer.completeError(const TransferCancelledException());
+      }
+    }
+
+    cancellation.addListener(onCancel);
+    try {
+      return await Future.any([future, completer.future]);
+    } finally {
+      cancellation.removeListener(onCancel);
+    }
+  }
 
   Future<void> _pollServer() async {
     final preset = _serverPreset;
@@ -713,11 +776,13 @@ class LocalShareService {
         final senderId = request['senderId'];
         final senderName = request['senderName'];
         final fileName = request['fileName'];
+        final relativePath = request['relativePath'];
         final size = request['originalSize'];
         if (id is! String ||
             senderId is! String ||
             senderName is! String ||
             fileName is! String ||
+            (relativePath != null && relativePath is! String) ||
             size is! int ||
             !_activeServerRequests.add(id)) {
           continue;
@@ -729,6 +794,7 @@ class LocalShareService {
             senderId: senderId,
             senderName: senderName,
             fileName: fileName,
+            relativePath: relativePath is String ? relativePath : null,
             size: size,
           ),
         );
@@ -744,6 +810,7 @@ class LocalShareService {
     required String senderId,
     required String senderName,
     required String fileName,
+    required String? relativePath,
     required int size,
   }) async {
     try {
@@ -753,6 +820,7 @@ class LocalShareService {
           size: size,
           senderAddress: senderName,
           senderName: senderName,
+          relativePath: relativePath,
         ),
       );
       final response = await _serverRequest(
@@ -809,12 +877,14 @@ class LocalShareService {
   ) async {
     final id = transfer['id'];
     final fileName = transfer['fileName'];
+    final relativePath = transfer['relativePath'];
     final originalSize = transfer['originalSize'];
     final transferSize = transfer['transferSize'];
     final compressed = transfer['compressed'];
     final senderName = transfer['senderName'];
     if (id is! String ||
         fileName is! String ||
+        (relativePath != null && relativePath is! String) ||
         originalSize is! int ||
         transferSize is! int ||
         compressed is! bool ||
@@ -826,7 +896,9 @@ class LocalShareService {
       return;
     }
 
-    final name = fileName;
+    final name = relativePath is String && relativePath.isNotEmpty
+        ? relativePath
+        : fileName;
     final cancellation = TransferCancellation();
     void reportProgress(TransferProgress progress) {
       onIncomingProgress(
@@ -867,7 +939,8 @@ class LocalShareService {
       }
       await _saveIncomingStream(
         incoming: compressed ? gzip.decoder.bind(response) : response,
-        fileName: name,
+        fileName: fileName,
+        relativePath: relativePath is String ? relativePath : null,
         originalSize: originalSize,
         cancellation: cancellation,
         onProgress: reportProgress,
@@ -1135,12 +1208,26 @@ class LocalShareService {
       }
     }
 
+    final encodedRelativePath = request.headers.value(
+      'X-LocalDrop-Relative-Path',
+    );
+    String? relativePath;
+    if (encodedRelativePath != null) {
+      try {
+        final decoded = Uri.decodeComponent(encodedRelativePath).trim();
+        if (decoded.isNotEmpty) relativePath = decoded;
+      } on FormatException {
+        // Fall back to saving the file directly in the destination folder.
+      }
+    }
+
     final transfer = IncomingTransfer(
       fileName: fileName,
       size: size,
       senderAddress:
           request.connectionInfo?.remoteAddress.address ?? 'Unknown device',
       senderName: senderName,
+      relativePath: relativePath,
     );
     late final bool accepted;
     try {
@@ -1161,6 +1248,7 @@ class LocalShareService {
     final ticket = _randomHex(24);
     _pendingUploads[ticket] = _PendingUpload(
       fileName: fileName,
+      relativePath: relativePath,
       originalSize: size,
       transferSize: transferSize,
       compressed: compressedValue == 'true',
@@ -1201,7 +1289,7 @@ class LocalShareService {
     void reportProgress(TransferProgress progress) {
       onIncomingProgress(
         IncomingTransferProgress(
-          fileName: upload.fileName,
+          fileName: upload.relativePath ?? upload.fileName,
           progress: progress,
           cancellation: cancellation,
         ),
@@ -1219,6 +1307,7 @@ class LocalShareService {
       await _saveIncomingStream(
         incoming: upload.compressed ? gzip.decoder.bind(request) : request,
         fileName: upload.fileName,
+        relativePath: upload.relativePath,
         originalSize: upload.originalSize,
         cancellation: cancellation,
         onProgress: reportProgress,
@@ -1234,7 +1323,7 @@ class LocalShareService {
       response.statusCode = HttpStatus.internalServerError;
       response.write('The file could not be saved: $error');
     } finally {
-      onIncomingTransferEnded(upload.fileName);
+      onIncomingTransferEnded(upload.relativePath ?? upload.fileName);
     }
     await response.close();
   }
@@ -1242,11 +1331,21 @@ class LocalShareService {
   Future<String> _saveIncomingStream({
     required Stream<List<int>> incoming,
     required String fileName,
+    String? relativePath,
     required int originalSize,
     TransferCancellation? cancellation,
     void Function(TransferProgress progress)? onProgress,
   }) async {
-    final safeName = safeIncomingFileName(fileName);
+    var safeName = safeIncomingFileName(fileName);
+    var relativeDirectory = '';
+    if (relativePath != null && relativePath.isNotEmpty) {
+      final safeRelative = safeIncomingRelativePath(relativePath);
+      final segments = safeRelative.split(Platform.pathSeparator);
+      if (segments.isNotEmpty) {
+        safeName = segments.removeLast();
+        relativeDirectory = segments.join(Platform.pathSeparator);
+      }
+    }
     final destination = saveDirectory();
     final isAndroidTree = destination?.startsWith('content://') ?? false;
     final stagingDirectory = isAndroidTree
@@ -1260,6 +1359,7 @@ class LocalShareService {
       outputFile = await _createOutputFile(
         safeName,
         destination: stagingDirectory?.path ?? destination,
+        relativeDirectory: isAndroidTree ? null : relativeDirectory,
       );
       sink = outputFile.openWrite();
       var receivedBytes = 0;
@@ -1300,6 +1400,7 @@ class LocalShareService {
               'treeUri': destination,
               'sourcePath': outputFile.path,
               'fileName': safeName,
+              'relativeDirectory': relativeDirectory,
             }) ??
             (throw const FileSystemException(
               'Android did not return the saved file location.',
@@ -1329,12 +1430,21 @@ class LocalShareService {
     return savedPath;
   }
 
-  Future<File> _createOutputFile(String fileName, {String? destination}) async {
+  Future<File> _createOutputFile(
+    String fileName, {
+    String? destination,
+    String? relativeDirectory,
+  }) async {
     final defaultPath =
         destination ??
         '${(await getApplicationDocumentsDirectory()).path}'
             '${Platform.pathSeparator}LocalDrop Received';
-    final directory = Directory(defaultPath);
+    var directory = Directory(defaultPath);
+    if (relativeDirectory != null && relativeDirectory.isNotEmpty) {
+      directory = Directory(
+        '${directory.path}${Platform.pathSeparator}$relativeDirectory',
+      );
+    }
     await directory.create(recursive: true);
 
     final dot = fileName.lastIndexOf('.');
@@ -1386,6 +1496,7 @@ class LocalShareService {
 class _PendingUpload {
   const _PendingUpload({
     required this.fileName,
+    required this.relativePath,
     required this.originalSize,
     required this.transferSize,
     required this.compressed,
@@ -1395,6 +1506,7 @@ class _PendingUpload {
   });
 
   final String fileName;
+  final String? relativePath;
   final int originalSize;
   final int transferSize;
   final bool compressed;

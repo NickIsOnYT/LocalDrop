@@ -43,6 +43,7 @@ class TransferNotifications {
     required String body,
     String? path,
     String? folder,
+    VoidCallback? onActivate,
   }) async {
     if (kIsWeb) return;
     try {
@@ -59,6 +60,8 @@ class TransferNotifications {
         final notification = LocalNotification(title: title, body: body);
         if (path != null && path.isNotEmpty) {
           notification.onClick = () => unawaited(_revealInExplorer(path));
+        } else if (onActivate != null) {
+          notification.onClick = onActivate;
         }
         _lastWindowsNotification = notification;
         await notification.show();

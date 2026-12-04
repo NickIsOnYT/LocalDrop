@@ -41,7 +41,7 @@ class _HomeScreenState extends State<HomeScreen>
   final TextEditingController _transferPortController = TextEditingController(
     text: '45821',
   );
-  final List<File> _pendingFiles = [];
+  final List<_SendItem> _pendingItems = [];
   late final LocalShareService _service = LocalShareService(
     deviceName: _deviceName,
     onIncomingTransfer: _confirmIncomingTransfer,
@@ -63,6 +63,8 @@ class _HomeScreenState extends State<HomeScreen>
   TransferCancellation? _receiveCancellation;
   String _deviceName = _defaultDeviceName;
   int _transferPort = 45821;
+  bool _autoTransferPort = true;
+  bool? _firewallAllowed;
   bool _isHovering = false;
   bool _unattendedTransfers = false;
   bool _compressBeforeSending = false;
@@ -157,6 +159,7 @@ class _HomeScreenState extends State<HomeScreen>
             transferPort is int && transferPort >= 1 && transferPort <= 65535
             ? transferPort
             : 45821;
+        _autoTransferPort = settings['autoTransferPort'] != false;
         final saveDirectory = settings['saveDirectory'];
         _saveDirectory = saveDirectory is String ? saveDirectory : null;
         final presets = settings['serverPresets'];
@@ -203,6 +206,7 @@ class _HomeScreenState extends State<HomeScreen>
         jsonEncode({
           'deviceName': _deviceName,
           'transferPort': _transferPort,
+          'autoTransferPort': _autoTransferPort,
           'unattendedTransfers': _unattendedTransfers,
           'compressBeforeSending': _compressBeforeSending,
           'runInBackground': _runInBackground,
@@ -255,16 +259,18 @@ class _HomeScreenState extends State<HomeScreen>
       _showMessage('Enter a port between 1 and 65535.');
       return;
     }
-    if (parsed == _transferPort && _service.isRunning) return;
+    if (!_autoTransferPort && parsed == _transferPort && _service.isRunning) {
+      return;
+    }
 
-    setState(() => _transferPort = parsed);
+    setState(() {
+      _transferPort = parsed;
+      _autoTransferPort = false;
+    });
     _transferPortController.text = parsed.toString();
+    await _saveSettings();
     try {
-      await _service.setTransferPort(parsed);
-      if (!_service.isRunning) {
-        await _startService();
-      }
-      await _saveSettings();
+      await _service.restart(port: parsed);
       final actual = _service.transferPort;
       _showMessage(
         actual == parsed
@@ -275,6 +281,136 @@ class _HomeScreenState extends State<HomeScreen>
       if (!mounted) return;
       setState(() => _serviceError = 'Could not use port $parsed: $error');
       _showMessage('Could not change the transfer port: $error');
+    }
+  }
+
+  Future<void> _setAutoTransferPort(bool enabled) async {
+    if (_autoTransferPort == enabled) return;
+    setState(() => _autoTransferPort = enabled);
+    await _saveSettings();
+    await _restartService();
+  }
+
+  Future<void> _restartService() async {
+    if (!mounted) return;
+    setState(() => _serviceError = null);
+    try {
+      await _service.restart(port: _autoTransferPort ? 0 : _transferPort);
+      if (!mounted) return;
+      setState(() {});
+      _showMessage(
+        'Discovery service restarted on port ${_service.transferPort}.',
+      );
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _serviceError = error.toString());
+      _showMessage('Could not restart discovery: $error');
+    }
+  }
+
+  Future<void> _runFirewallHelper() async {
+    if (kIsWeb || !Platform.isWindows) return;
+    File? logFile;
+    try {
+      final temp = await getTemporaryDirectory();
+      final script = File(
+        '${temp.path}${Platform.pathSeparator}localdrop-allow-firewall.ps1',
+      );
+      await script.writeAsString(_firewallScript);
+      logFile = File(
+        '${temp.path}${Platform.pathSeparator}localdrop-firewall.log',
+      );
+      try {
+        if (await logFile.exists()) await logFile.delete();
+      } on FileSystemException {
+        // A stale log is harmless; the helper overwrites it.
+      }
+
+      String psSingle(String value) => "'${value.replaceAll("'", "''")}'";
+      final argumentList = [
+        psSingle('-NoProfile'),
+        psSingle('-ExecutionPolicy'),
+        psSingle('Bypass'),
+        psSingle('-File'),
+        psSingle('"${script.path}"'),
+        psSingle('-ExecutablePath'),
+        psSingle('"${Platform.resolvedExecutable}"'),
+      ].join(',');
+      final command =
+          r'$p = Start-Process -FilePath powershell.exe -Verb RunAs '
+          '-Wait -PassThru -ArgumentList @($argumentList); '
+          r'exit $p.ExitCode';
+
+      final result = await Process.run('powershell.exe', [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        command,
+      ]);
+      if (!mounted) return;
+      if (result.exitCode == 0) {
+        _showMessage('Windows Firewall now allows LocalDrop.');
+      } else {
+        var detail = '';
+        try {
+          if (await logFile.exists()) {
+            detail = (await logFile.readAsString()).trim();
+          }
+        } on FileSystemException {
+          // Fall back to the launcher's stderr.
+        }
+        if (detail.isEmpty) detail = '${result.stderr}'.trim();
+        _showMessage(
+          detail.isEmpty
+              ? 'The firewall helper did not finish (exit ${result.exitCode}). '
+                    'The elevation prompt may have been cancelled.'
+              : 'The firewall helper failed: $detail',
+        );
+      }
+    } on ProcessException catch (error) {
+      _showMessage('Could not launch the firewall helper: ${error.message}');
+    } on FileSystemException catch (error) {
+      _showMessage('Could not prepare the firewall helper: ${error.message}');
+    }
+  }
+
+  Future<bool> _checkFirewallAllowed() async {
+    if (kIsWeb || !Platform.isWindows) {
+      _firewallAllowed = false;
+      return false;
+    }
+    try {
+      String psSingle(String value) => "'${value.replaceAll("'", "''")}'";
+      final command =
+          r'''
+$exe = __EXE__;
+$rules = Get-NetFirewallApplicationFilter -Program $exe -ErrorAction SilentlyContinue |
+    ForEach-Object { $_ | Get-NetFirewallRule };
+$allowed = @($rules | Where-Object {
+    $_.Direction -eq 'Inbound' -and
+    $_.Action -eq 'Allow' -and
+    $_.Enabled -eq $true -and
+    ($_.Profile -match 'Private|Domain|Any')
+});
+if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
+'''
+              .replaceFirst('__EXE__', psSingle(Platform.resolvedExecutable));
+      final result = await Process.run('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        command,
+      ]);
+      final allowed =
+          result.exitCode == 0 && '${result.stdout}'.contains('ALLOWED');
+      _firewallAllowed = allowed;
+      return allowed;
+    } on Object {
+      _firewallAllowed = false;
+      return false;
     }
   }
 
@@ -701,6 +837,9 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _showWindow() async {
+    if (await window.windowManager.isMinimized()) {
+      await window.windowManager.restore();
+    }
     await window.windowManager.show();
     await window.windowManager.focus();
     _service.refreshPresence();
@@ -714,7 +853,7 @@ class _HomeScreenState extends State<HomeScreen>
 
   Future<void> _startService() async {
     try {
-      await _service.start(port: _transferPort);
+      await _service.start(port: _autoTransferPort ? 0 : _transferPort);
       _serviceError = null;
     } on SocketException catch (error) {
       _serviceError = error.message;
@@ -733,6 +872,27 @@ class _HomeScreenState extends State<HomeScreen>
   Future<bool> _confirmIncomingTransfer(IncomingTransfer transfer) async {
     if (!mounted) return false;
     if (_unattendedTransfers) return true;
+
+    final sender = transfer.senderName ?? transfer.senderAddress;
+    final displayName = transfer.relativePath ?? transfer.fileName;
+    if (!kIsWeb && Platform.isWindows) {
+      // Bring the approval prompt to the front instead of leaving the sender
+      // waiting on a minimized or tray-hidden window.
+      await _showWindow();
+    }
+    unawaited(
+      TransferNotifications.show(
+        title: 'Incoming file',
+        body:
+            '$sender wants to send $displayName. '
+            'Open LocalDrop to approve.',
+        onActivate: () {
+          if (!kIsWeb && Platform.isWindows) unawaited(_showWindow());
+        },
+      ),
+    );
+
+    if (!mounted) return false;
     return await showDialog<bool>(
           context: context,
           barrierDismissible: false,
@@ -743,7 +903,7 @@ class _HomeScreenState extends State<HomeScreen>
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  transfer.fileName,
+                  displayName,
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
                 const SizedBox(height: 8),
@@ -804,6 +964,12 @@ class _HomeScreenState extends State<HomeScreen>
     final cancellation = _sendCancellation;
     if (cancellation == null) return;
     cancellation.cancel();
+    setState(() {
+      _sendingFile = null;
+      _sendCancellation = null;
+      _transferProgress = null;
+    });
+    _showMessage('Cancelling transfer…');
   }
 
   void _showReceivedMessage(ReceivedFile file) {
@@ -841,98 +1007,194 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  void _handleDrop(List<DropItem> items) {
+  Future<void> _pickFolder() async {
+    final uri = await FilePicker.pickDirectory();
+    if (uri == null || !mounted) return;
+    if (uri.scheme != 'file') {
+      _showMessage('Folder sending is only available on desktop.');
+      return;
+    }
+    await _addFolder(Directory(uri.toFilePath()));
+  }
+
+  Future<void> _handleDrop(List<DropItem> items) async {
     final files = <File>[];
-    for (final item in items.whereType<DropItemFile>()) {
-      if (item.path.isNotEmpty) files.add(File(item.path));
+    final folders = <Directory>[];
+    for (final item in items) {
+      if (item.path.isEmpty) continue;
+      if (item is DropItemDirectory) {
+        folders.add(Directory(item.path));
+        continue;
+      }
+      final type = FileSystemEntity.typeSync(item.path);
+      if (type == FileSystemEntityType.directory) {
+        folders.add(Directory(item.path));
+      } else {
+        files.add(File(item.path));
+      }
     }
     _addFiles(files);
-    if (files.isEmpty) _showMessage('Drop files to add them to the send list.');
+    for (final folder in folders) {
+      await _addFolder(folder);
+    }
+    if (files.isEmpty && folders.isEmpty) {
+      _showMessage('Drop files or folders to add them to the send list.');
+    }
   }
 
   void _addFiles(Iterable<File> files) {
-    final existing = _pendingFiles.map((file) => file.absolute.path).toSet();
-    final added = files
-        .where((file) => existing.add(file.absolute.path))
-        .toList(growable: false);
+    final existing = _pendingItems.map((item) => item.path).toSet();
+    final added = <_SendItem>[];
+    for (final file in files) {
+      if (existing.add(file.absolute.path)) {
+        added.add(_SendItem.file(file));
+      }
+    }
     if (added.isEmpty) return;
-    setState(() => _pendingFiles.addAll(added));
+    setState(() => _pendingItems.addAll(added));
+  }
+
+  Future<void> _addFolder(Directory folder) async {
+    final files = <File>[];
+    try {
+      await for (final entity in folder.list(
+        recursive: true,
+        followLinks: false,
+      )) {
+        if (entity is File) files.add(entity);
+      }
+    } on FileSystemException catch (error) {
+      _showMessage('Could not read ${folder.path}: ${error.message}');
+      return;
+    }
+    if (!mounted) return;
+    if (files.isEmpty) {
+      _showMessage('${_baseName(folder.absolute.path)} is empty.');
+      return;
+    }
+    files.sort((a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
+    final existing = _pendingItems.map((item) => item.path).toSet();
+    if (!existing.add(folder.absolute.path)) return;
+    setState(() {
+      _pendingItems.add(_SendItem.folder(folder, files));
+    });
   }
 
   Future<void> _sendFiles() async {
     final recipient = _selectedDevice;
-    if (recipient == null || _pendingFiles.isEmpty) return;
+    if (recipient == null || _pendingItems.isEmpty) return;
 
     var sentCount = 0;
-    while (_pendingFiles.isNotEmpty && mounted) {
-      final file = _pendingFiles.first;
-      final fileName = file.uri.pathSegments.last;
-      final cancellation = TransferCancellation();
-      setState(() {
-        _sendingFile = fileName;
-        _sendCancellation = cancellation;
-        _transferProgress = const TransferProgress(
-          phase: TransferPhase.preparing,
-        );
-      });
-      try {
-        await _service.sendFile(
-          file,
-          recipient,
-          compress: _compressBeforeSending,
-          cancellation: cancellation,
-          onProgress: (progress) {
-            if (!mounted) return;
-            setState(() => _transferProgress = progress);
-          },
-        );
-      } on TransferCancelledException {
+    while (_pendingItems.isNotEmpty && mounted) {
+      final item = _pendingItems.first;
+      if (item.isFolder) {
+        final files = item.folderFiles!;
+        while (files.isNotEmpty && mounted) {
+          final file = files.first;
+          final relativePath = _folderRelativePath(item.folder!, file);
+          final outcome = await _sendOneFile(
+            file,
+            recipient,
+            relativePath: relativePath,
+          );
+          if (outcome != _SendOutcome.sent) {
+            _reportSendOutcome(outcome);
+            return;
+          }
+          sentCount++;
+          if (mounted) setState(() => files.removeAt(0));
+        }
         if (!mounted) return;
+        setState(() => _pendingItems.remove(item));
+        unawaited(
+          TransferNotifications.show(
+            title: 'Folder sent',
+            body: '${item.name} was sent to ${recipient.name}.',
+          ),
+        );
+      } else {
+        final file = item.file!;
+        final outcome = await _sendOneFile(file, recipient);
+        if (outcome != _SendOutcome.sent) {
+          _reportSendOutcome(outcome);
+          return;
+        }
+        sentCount++;
+        if (!mounted) return;
+        setState(() => _pendingItems.remove(item));
+        unawaited(
+          TransferNotifications.show(
+            title: 'File sent',
+            body: '${item.name} was sent to ${recipient.name}.',
+          ),
+        );
+      }
+    }
+
+    if (mounted && sentCount > 0) {
+      _showMessage('Sent $sentCount ${sentCount == 1 ? 'file' : 'files'}');
+    }
+  }
+
+  Future<_SendOutcome> _sendOneFile(
+    File file,
+    NearbyDevice recipient, {
+    String? relativePath,
+  }) async {
+    final fileName = file.uri.pathSegments.last;
+    final cancellation = TransferCancellation();
+    setState(() {
+      _sendingFile = relativePath ?? fileName;
+      _sendCancellation = cancellation;
+      _transferProgress = const TransferProgress(
+        phase: TransferPhase.preparing,
+      );
+    });
+    try {
+      await _service.sendFile(
+        file,
+        recipient,
+        relativePath: relativePath,
+        compress: _compressBeforeSending,
+        cancellation: cancellation,
+        onProgress: (progress) {
+          if (!mounted) return;
+          setState(() => _transferProgress = progress);
+        },
+      );
+      return _SendOutcome.sent;
+    } on TransferCancelledException {
+      return _SendOutcome.cancelled;
+    } catch (error) {
+      if (mounted) _showMessage('Could not send $fileName: $error');
+      return _SendOutcome.failed;
+    } finally {
+      if (mounted) {
         setState(() {
           _sendingFile = null;
           _sendCancellation = null;
           _transferProgress = null;
         });
-        _showMessage('Transfer cancelled.');
-        break;
-      } catch (error) {
-        if (mounted) {
-          setState(() {
-            _sendingFile = null;
-            _sendCancellation = null;
-            _transferProgress = null;
-          });
-        }
-        _showMessage('Could not send $fileName: $error');
-        break;
-      }
-
-      sentCount++;
-      unawaited(
-        TransferNotifications.show(
-          title: 'File sent',
-          body: '$fileName was sent to ${recipient.name}.',
-        ),
-      );
-      if (!mounted) return;
-      setState(() {
-        _pendingFiles.remove(file);
-        _sendingFile = null;
-        _sendCancellation = null;
-        _transferProgress = null;
-      });
-    }
-
-    if (mounted) {
-      setState(() {
-        _sendingFile = null;
-        _sendCancellation = null;
-        _transferProgress = null;
-      });
-      if (sentCount > 0) {
-        _showMessage('Sent $sentCount ${sentCount == 1 ? 'file' : 'files'}');
       }
     }
+  }
+
+  void _reportSendOutcome(_SendOutcome outcome) {
+    if (outcome == _SendOutcome.cancelled && mounted) {
+      _showMessage('Transfer cancelled.');
+    }
+  }
+
+  String _folderRelativePath(Directory folder, File file) {
+    final base = folder.absolute.path;
+    final prefix = base.endsWith(Platform.pathSeparator)
+        ? base
+        : '$base${Platform.pathSeparator}';
+    final filePath = file.absolute.path;
+    final relative = filePath.startsWith(prefix)
+        ? filePath.substring(prefix.length)
+        : file.uri.pathSegments.last;
+    return '${_baseName(folder.absolute.path)}/${relative.replaceAll('\\', '/')}';
   }
 
   void _showMessage(String message) {
@@ -943,174 +1205,240 @@ class _HomeScreenState extends State<HomeScreen>
 
   Future<void> _showSettings() async {
     final isWindows = !kIsWeb && Platform.isWindows;
+    var firewallCheckStarted = false;
+    if (isWindows) _firewallAllowed = null;
     await showDialog<void>(
       context: context,
       builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          constraints: isWindows ? const BoxConstraints(minWidth: 480) : null,
-          title: const Text('Settings'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('Save received files to'),
-                const SizedBox(height: 4),
-                Text(
-                  _saveDirectoryLabel,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Color(0xFFADB3B7)),
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  children: [
-                    OutlinedButton(
-                      onPressed: () async {
-                        await _chooseSaveDirectory();
-                        if (context.mounted) setDialogState(() {});
-                      },
-                      child: const Text('Change folder'),
-                    ),
-                    if (_saveDirectory != null)
-                      TextButton(
+        builder: (context, setDialogState) {
+          if (isWindows && !firewallCheckStarted) {
+            firewallCheckStarted = true;
+            unawaited(() async {
+              await _checkFirewallAllowed();
+              if (context.mounted) setDialogState(() {});
+            }());
+          }
+          return AlertDialog(
+            constraints: isWindows ? const BoxConstraints(minWidth: 480) : null,
+            title: const Text('Settings'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('Save received files to'),
+                  const SizedBox(height: 4),
+                  Text(
+                    _saveDirectoryLabel,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Color(0xFFADB3B7)),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      OutlinedButton(
                         onPressed: () async {
-                          await _resetSaveDirectory();
+                          await _chooseSaveDirectory();
                           if (context.mounted) setDialogState(() {});
                         },
-                        child: const Text('Reset'),
+                        child: const Text('Change folder'),
                       ),
-                  ],
-                ),
-                const SizedBox(height: 18),
-                const Text('Device name'),
-                const SizedBox(height: 6),
-                TextField(
-                  controller: _deviceNameController,
-                  textInputAction: TextInputAction.done,
-                  onSubmitted: (_) async {
-                    await _applyDeviceName();
-                    if (context.mounted) setDialogState(() {});
-                  },
-                  decoration: const InputDecoration(
-                    helperText: 'Shown to nearby devices.',
+                      if (_saveDirectory != null)
+                        TextButton(
+                          onPressed: () async {
+                            await _resetSaveDirectory();
+                            if (context.mounted) setDialogState(() {});
+                          },
+                          child: const Text('Reset'),
+                        ),
+                    ],
                   ),
-                ),
-                const SizedBox(height: 8),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: OutlinedButton(
-                    onPressed: () async {
+                  const SizedBox(height: 18),
+                  const Text('Device name'),
+                  const SizedBox(height: 6),
+                  TextField(
+                    controller: _deviceNameController,
+                    textInputAction: TextInputAction.done,
+                    onSubmitted: (_) async {
                       await _applyDeviceName();
                       if (context.mounted) setDialogState(() {});
                     },
-                    child: const Text('Update name'),
+                    decoration: const InputDecoration(
+                      helperText: 'Shown to nearby devices.',
+                    ),
                   ),
-                ),
-                const SizedBox(height: 18),
-                const Text('Transfer port'),
-                const SizedBox(height: 6),
-                TextField(
-                  controller: _transferPortController,
-                  keyboardType: TextInputType.number,
-                  textInputAction: TextInputAction.done,
-                  onSubmitted: (_) async {
-                    await _applyTransferPort();
-                    if (context.mounted) setDialogState(() {});
-                  },
-                  decoration: const InputDecoration(
-                    helperText:
-                        'Default 45821. Another free port is chosen when busy.',
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton(
+                      onPressed: () async {
+                        await _applyDeviceName();
+                        if (context.mounted) setDialogState(() {});
+                      },
+                      child: const Text('Update name'),
+                    ),
                   ),
-                ),
-                const SizedBox(height: 8),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: OutlinedButton(
-                    onPressed: () async {
+                  const SizedBox(height: 18),
+                  const Text('Transfer port'),
+                  const SizedBox(height: 6),
+                  TextField(
+                    controller: _transferPortController,
+                    enabled: !_autoTransferPort,
+                    keyboardType: TextInputType.number,
+                    textInputAction: TextInputAction.done,
+                    onSubmitted: (_) async {
                       await _applyTransferPort();
                       if (context.mounted) setDialogState(() {});
                     },
-                    child: const Text('Update port'),
+                    decoration: const InputDecoration(
+                      helperText:
+                          'Used when automatic port selection is off. '
+                          'Another free port is chosen if it is busy.',
+                    ),
                   ),
-                ),
-                const Divider(height: 28),
-                SwitchListTile.adaptive(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Unattended transfers'),
-                  value: _unattendedTransfers,
-                  onChanged: (enabled) async {
-                    await _setUnattendedTransfers(enabled);
-                    setDialogState(() {});
-                  },
-                ),
-                SwitchListTile.adaptive(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Compress before sending'),
-                  value: _compressBeforeSending,
-                  onChanged: (enabled) async {
-                    await _setCompression(enabled);
-                    setDialogState(() {});
-                  },
-                ),
-                if (!kIsWeb && (Platform.isWindows || Platform.isAndroid))
-                  SwitchListTile.adaptive(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('Run in background'),
-                    subtitle: !kIsWeb && Platform.isAndroid
-                        ? const Text(
-                            'Requests unrestricted battery use instead of a '
-                            'persistent notification.',
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      OutlinedButton(
+                        onPressed: () async {
+                          await _applyTransferPort();
+                          if (context.mounted) setDialogState(() {});
+                        },
+                        child: const Text('Update port'),
+                      ),
+                      OutlinedButton(
+                        onPressed: () async {
+                          await _restartService();
+                          if (context.mounted) setDialogState(() {});
+                        },
+                        child: const Text('Restart discovery'),
+                      ),
+                      if (isWindows)
+                        if (_firewallAllowed == true)
+                          const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.verified_user_outlined,
+                                size: 18,
+                                color: Color(0xFFB7E27A),
+                              ),
+                              SizedBox(width: 6),
+                              Text('Windows Firewall allowed'),
+                            ],
                           )
-                        : null,
-                    value: _runInBackground,
+                        else
+                          OutlinedButton(
+                            onPressed: _firewallAllowed == null
+                                ? null
+                                : () async {
+                                    await _runFirewallHelper();
+                                    await _checkFirewallAllowed();
+                                    if (context.mounted) setDialogState(() {});
+                                  },
+                            child: Text(
+                              _firewallAllowed == null
+                                  ? 'Checking firewall…'
+                                  : 'Allow through firewall',
+                            ),
+                          ),
+                    ],
+                  ),
+                  SwitchListTile.adaptive(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Choose a free port automatically'),
+                    subtitle: Text(
+                      _service.isRunning
+                          ? 'Currently using port ${_service.transferPort}.'
+                          : 'The discovery service is stopped.',
+                    ),
+                    value: _autoTransferPort,
                     onChanged: (enabled) async {
-                      await _setBackground(enabled);
+                      await _setAutoTransferPort(enabled);
+                      if (context.mounted) setDialogState(() {});
+                    },
+                  ),
+                  const Divider(height: 28),
+                  SwitchListTile.adaptive(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Unattended transfers'),
+                    value: _unattendedTransfers,
+                    onChanged: (enabled) async {
+                      await _setUnattendedTransfers(enabled);
                       setDialogState(() {});
                     },
                   ),
-                if (isWindows) ...[
                   SwitchListTile.adaptive(
                     contentPadding: EdgeInsets.zero,
-                    title: const Text('Open at startup'),
-                    value: _startOnStartup,
+                    title: const Text('Compress before sending'),
+                    value: _compressBeforeSending,
                     onChanged: (enabled) async {
-                      await _setStartupPreference(startOnStartup: enabled);
+                      await _setCompression(enabled);
                       setDialogState(() {});
                     },
                   ),
-                  SwitchListTile.adaptive(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('Start in tray'),
-                    subtitle: const Text('When opening at startup'),
-                    value: _startInTray,
-                    onChanged: _startOnStartup
-                        ? (enabled) async {
-                            await _setStartupPreference(startInTray: enabled);
-                            setDialogState(() {});
-                          }
-                        : null,
-                  ),
+                  if (!kIsWeb && (Platform.isWindows || Platform.isAndroid))
+                    SwitchListTile.adaptive(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Run in background'),
+                      subtitle: !kIsWeb && Platform.isAndroid
+                          ? const Text(
+                              'Requests unrestricted battery use instead of a '
+                              'persistent notification.',
+                            )
+                          : null,
+                      value: _runInBackground,
+                      onChanged: (enabled) async {
+                        await _setBackground(enabled);
+                        setDialogState(() {});
+                      },
+                    ),
+                  if (isWindows) ...[
+                    SwitchListTile.adaptive(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Open at startup'),
+                      value: _startOnStartup,
+                      onChanged: (enabled) async {
+                        await _setStartupPreference(startOnStartup: enabled);
+                        setDialogState(() {});
+                      },
+                    ),
+                    SwitchListTile.adaptive(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Start in tray'),
+                      subtitle: const Text('When opening at startup'),
+                      value: _startInTray,
+                      onChanged: _startOnStartup
+                          ? (enabled) async {
+                              await _setStartupPreference(startInTray: enabled);
+                              setDialogState(() {});
+                            }
+                          : null,
+                    ),
+                  ],
+                  if (!kIsWeb) _buildServerSettings(setDialogState),
+                  if (_settingsError != null) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      _settingsError!,
+                      style: const TextStyle(color: Color(0xFFFF8B80)),
+                    ),
+                  ],
                 ],
-                if (!kIsWeb) _buildServerSettings(setDialogState),
-                if (_settingsError != null) ...[
-                  const SizedBox(height: 12),
-                  Text(
-                    _settingsError!,
-                    style: const TextStyle(color: Color(0xFFFF8B80)),
-                  ),
-                ],
-              ],
+              ),
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Done'),
-            ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Done'),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -1209,7 +1537,7 @@ class _HomeScreenState extends State<HomeScreen>
                 const SizedBox(height: 2),
                 Text(
                   '${_deviceName.isEmpty ? 'This device' : _deviceName} · '
-                  'port ${_service.isRunning ? _service.transferPort : _transferPort}',
+                  'port ${_service.isRunning ? _service.transferPort : (_autoTransferPort ? 'automatic' : _transferPort)}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -1250,7 +1578,7 @@ class _HomeScreenState extends State<HomeScreen>
         _SectionHeading(title: 'Send files'),
         const SizedBox(height: 14),
         _buildDropArea(),
-        if (_pendingFiles.isNotEmpty) ...[
+        if (_pendingItems.isNotEmpty) ...[
           const SizedBox(height: 16),
           Row(
             children: [
@@ -1261,7 +1589,7 @@ class _HomeScreenState extends State<HomeScreen>
               const Spacer(),
               TextButton(
                 onPressed: _sendingFile == null
-                    ? () => setState(_pendingFiles.clear)
+                    ? () => setState(_pendingItems.clear)
                     : null,
                 child: const Text('Clear'),
               ),
@@ -1270,14 +1598,14 @@ class _HomeScreenState extends State<HomeScreen>
           Card(
             child: Column(
               children: [
-                for (var index = 0; index < _pendingFiles.length; index++) ...[
-                  _PendingFileRow(
-                    file: _pendingFiles[index],
+                for (var index = 0; index < _pendingItems.length; index++) ...[
+                  _PendingItemRow(
+                    item: _pendingItems[index],
                     onRemove: _sendingFile == null
-                        ? () => setState(() => _pendingFiles.removeAt(index))
+                        ? () => setState(() => _pendingItems.removeAt(index))
                         : null,
                   ),
-                  if (index != _pendingFiles.length - 1)
+                  if (index != _pendingItems.length - 1)
                     const Divider(height: 1, indent: 16, endIndent: 16),
                 ],
               ],
@@ -1298,7 +1626,7 @@ class _HomeScreenState extends State<HomeScreen>
           child: FilledButton.icon(
             onPressed:
                 _selectedDevice != null &&
-                    _pendingFiles.isNotEmpty &&
+                    _pendingItems.isNotEmpty &&
                     _sendingFile == null
                 ? _sendFiles
                 : null,
@@ -1347,19 +1675,33 @@ class _HomeScreenState extends State<HomeScreen>
           ),
           const SizedBox(height: 12),
           Text(
-            _isHovering ? 'Drop to add files' : 'Drop files here',
+            _isHovering
+                ? 'Drop to add files or folders'
+                : 'Drop files or folders here',
             style: Theme.of(context).textTheme.titleMedium,
           ),
           const SizedBox(height: 5),
           const Text(
-            'Drop or choose files',
+            'Drop or choose files and folders',
             style: TextStyle(color: Color(0xFFADB3B7), fontSize: 13),
           ),
           const SizedBox(height: 14),
-          OutlinedButton.icon(
-            onPressed: _sendingFile == null ? _pickFiles : null,
-            icon: const Icon(Icons.folder_open_outlined, size: 18),
-            label: const Text('Choose files'),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            alignment: WrapAlignment.center,
+            children: [
+              OutlinedButton.icon(
+                onPressed: _sendingFile == null ? _pickFiles : null,
+                icon: const Icon(Icons.insert_drive_file_outlined, size: 18),
+                label: const Text('Choose files'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _sendingFile == null ? _pickFolder : null,
+                icon: const Icon(Icons.folder_open_outlined, size: 18),
+                label: const Text('Choose folder'),
+              ),
+            ],
           ),
         ],
       ),
@@ -1367,7 +1709,9 @@ class _HomeScreenState extends State<HomeScreen>
 
     if (!kIsWeb && Platform.isWindows) {
       return DropTarget(
-        onDragDone: (details) => _handleDrop(details.files),
+        onDragDone: (details) {
+          unawaited(_handleDrop(details.files));
+        },
         onDragEntered: (_) => setState(() => _isHovering = true),
         onDragExited: (_) => setState(() => _isHovering = false),
         child: area,
@@ -1606,47 +1950,58 @@ class _TransferProgressBar extends StatelessWidget {
   }
 }
 
-class _PendingFileRow extends StatelessWidget {
-  const _PendingFileRow({required this.file, required this.onRemove});
+class _PendingItemRow extends StatelessWidget {
+  const _PendingItemRow({required this.item, required this.onRemove});
 
-  final File file;
+  final _SendItem item;
   final VoidCallback? onRemove;
 
   @override
   Widget build(BuildContext context) {
-    final name = file.uri.pathSegments.last;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
       child: Row(
         children: [
-          const Icon(
-            Icons.insert_drive_file_outlined,
+          Icon(
+            item.isFolder
+                ? Icons.folder_outlined
+                : Icons.insert_drive_file_outlined,
             size: 20,
-            color: Color(0xFFB7E27A),
+            color: const Color(0xFFB7E27A),
           ),
           const SizedBox(width: 11),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis),
                 const SizedBox(height: 3),
-                FutureBuilder<int>(
-                  future: file.length(),
-                  builder: (context, snapshot) => Text(
-                    snapshot.hasData ? _formatBytes(snapshot.data!) : ' ',
+                if (item.isFolder)
+                  Text(
+                    '${item.fileCount} '
+                    '${item.fileCount == 1 ? 'file' : 'files'}',
                     style: const TextStyle(
                       color: Color(0xFFADB3B7),
                       fontSize: 12,
                     ),
+                  )
+                else
+                  FutureBuilder<int>(
+                    future: item.file!.length(),
+                    builder: (context, snapshot) => Text(
+                      snapshot.hasData ? _formatBytes(snapshot.data!) : ' ',
+                      style: const TextStyle(
+                        color: Color(0xFFADB3B7),
+                        fontSize: 12,
+                      ),
+                    ),
                   ),
-                ),
               ],
             ),
           ),
           IconButton(
             onPressed: onRemove,
-            tooltip: 'Remove file',
+            tooltip: item.isFolder ? 'Remove folder' : 'Remove file',
             icon: const Icon(Icons.close, size: 18),
           ),
         ],
@@ -1714,7 +2069,7 @@ class _DeviceTile extends StatelessWidget {
                     const SizedBox(height: 4),
                     Text(
                       device.serverPresetId == null
-                          ? device.address
+                          ? '${device.address}:${device.port}'
                           : 'Via server · ${device.address}',
                       style: const TextStyle(
                         color: Color(0xFFADB3B7),
@@ -1794,6 +2149,67 @@ class _MessageCard extends StatelessWidget {
   }
 }
 
+const String _firewallScript = r'''
+param([string]$ExecutablePath)
+
+$ErrorActionPreference = 'Stop'
+$logPath = Join-Path $env:TEMP 'localdrop-firewall.log'
+
+try {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'This helper must run as Administrator.'
+    }
+
+    if (-not $ExecutablePath -or -not (Test-Path -LiteralPath $ExecutablePath)) {
+        throw "The LocalDrop executable could not be found: $ExecutablePath"
+    }
+    $ExecutablePath = (Resolve-Path -LiteralPath $ExecutablePath).Path
+    Write-Host "Allowing LocalDrop through Windows Firewall: $ExecutablePath"
+
+    foreach ($rule in @(
+        @{ Name = 'LocalDrop (TCP)'; Protocol = 'TCP' },
+        @{ Name = 'LocalDrop (UDP)'; Protocol = 'UDP' }
+    )) {
+        Get-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        New-NetFirewallRule `
+            -DisplayName $rule.Name `
+            -Direction Inbound `
+            -Program $ExecutablePath `
+            -Protocol $rule.Protocol `
+            -Action Allow `
+            -Profile Private, Domain | Out-Null
+    }
+
+    Get-NetFirewallApplicationFilter |
+        Where-Object { $_.Program -eq $ExecutablePath } |
+        ForEach-Object { $_ | Get-NetFirewallRule } |
+        Select-Object DisplayName, Enabled, Profile, Direction, Action |
+        Format-Table -AutoSize
+
+    Write-Host 'Done. Restart LocalDrop on this device, then try the transfer again.'
+    'OK' | Set-Content -LiteralPath $logPath
+    Start-Sleep -Seconds 3
+}
+catch {
+    ($_ | Out-String) | Set-Content -LiteralPath $logPath
+    Write-Host ''
+    Write-Host "Firewall helper failed: $($_.Exception.Message)" -ForegroundColor Red
+    Start-Sleep -Seconds 5
+    throw
+}
+''';
+
+String _baseName(String path) {
+  final segments = path.split(RegExp(r'[/\\]'));
+  for (var i = segments.length - 1; i >= 0; i--) {
+    if (segments[i].isNotEmpty) return segments[i];
+  }
+  return path;
+}
+
 String _formatBytes(int bytes) {
   if (bytes < 1024) return '$bytes B';
   if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
@@ -1801,4 +2217,26 @@ String _formatBytes(int bytes) {
     return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
   return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+}
+
+enum _SendOutcome { sent, cancelled, failed }
+
+class _SendItem {
+  _SendItem.file(this.file) : folder = null, folderFiles = null;
+
+  _SendItem.folder(this.folder, List<File> files)
+    : file = null,
+      folderFiles = List<File>.of(files);
+
+  final File? file;
+  final Directory? folder;
+  final List<File>? folderFiles;
+
+  bool get isFolder => folder != null;
+
+  String get path => (file ?? folder)!.absolute.path;
+
+  String get name => _baseName((file ?? folder)!.absolute.path);
+
+  int get fileCount => folderFiles?.length ?? (file == null ? 0 : 1);
 }

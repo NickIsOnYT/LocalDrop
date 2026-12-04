@@ -331,6 +331,7 @@ class MainActivity : FlutterActivity() {
         val treeUri = call.argument<String>("treeUri")?.let(Uri::parse)
         val sourcePath = call.argument<String>("sourcePath")
         val fileName = call.argument<String>("fileName")
+        val relativeDirectory = call.argument<String>("relativeDirectory")
         if (treeUri == null || sourcePath.isNullOrBlank() || fileName.isNullOrBlank()) {
             result.error("invalid_arguments", "A folder, source file, and name are required.", null)
             return
@@ -339,7 +340,7 @@ class MainActivity : FlutterActivity() {
         fileExecutor.execute {
             var destination: Uri? = null
             try {
-                destination = createUniqueDocument(treeUri, fileName)
+                destination = createUniqueDocument(treeUri, relativeDirectory, fileName)
                 val input = File(sourcePath).inputStream()
                 val output = contentResolver.openOutputStream(destination)
                     ?: throw IllegalStateException("Could not open the selected folder.")
@@ -366,9 +367,12 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun createUniqueDocument(treeUri: Uri, fileName: String): Uri {
-        val treeId = DocumentsContract.getTreeDocumentId(treeUri)
-        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeId)
+    private fun createUniqueDocument(
+        treeUri: Uri,
+        relativeDirectory: String?,
+        fileName: String
+    ): Uri {
+        val parentUri = resolveDirectory(treeUri, relativeDirectory)
         val dot = fileName.lastIndexOf('.')
         val stem = if (dot > 0) fileName.substring(0, dot) else fileName
         val extension = if (dot > 0) fileName.substring(dot) else ""
@@ -388,6 +392,66 @@ class MainActivity : FlutterActivity() {
             mimeType,
             candidate
         ) ?: throw IllegalStateException("Could not create the file in the selected folder.")
+    }
+
+    private fun resolveDirectory(treeUri: Uri, relativeDirectory: String?): Uri {
+        val treeId = DocumentsContract.getTreeDocumentId(treeUri)
+        var parent = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeId)
+        if (relativeDirectory.isNullOrBlank()) return parent
+        for (segment in relativeDirectory.split('/', '\\')) {
+            val name = segment.trim()
+            if (name.isEmpty() || name == "." || name == "..") continue
+            parent = findOrCreateDirectory(parent, name)
+        }
+        return parent
+    }
+
+    private fun findOrCreateDirectory(parentUri: Uri, name: String): Uri {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+            parentUri,
+            DocumentsContract.getDocumentId(parentUri)
+        )
+        contentResolver.query(
+            childrenUri,
+            arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+            ),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            val idColumn = cursor.getColumnIndex(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID
+            )
+            val nameColumn = cursor.getColumnIndex(
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME
+            )
+            val mimeColumn = cursor.getColumnIndex(
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+            )
+            while (cursor.moveToNext()) {
+                if (nameColumn >= 0 && mimeColumn >= 0 &&
+                    cursor.getString(nameColumn) == name &&
+                    cursor.getString(mimeColumn) ==
+                    DocumentsContract.Document.MIME_TYPE_DIR
+                ) {
+                    return DocumentsContract.buildDocumentUriUsingTree(
+                        parentUri,
+                        cursor.getString(idColumn)
+                    )
+                }
+            }
+        }
+        return DocumentsContract.createDocument(
+            contentResolver,
+            parentUri,
+            DocumentsContract.Document.MIME_TYPE_DIR,
+            name
+        ) ?: throw IllegalStateException(
+            "Could not create the folder in the selected location."
+        )
     }
 
     private fun documentExists(parentUri: Uri, fileName: String): Boolean {

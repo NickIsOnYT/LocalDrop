@@ -50,6 +50,10 @@ try {
     }
     Copy-WindowsRelease -OutputDirectory 'windows-x64' `
         -ExecutableName 'LocalDrop-Windows.exe'
+    Copy-Item -Path (Join-Path $root 'allow-firewall.ps1') `
+        -Destination (Join-Path $builds 'windows-x64') -Force
+    Copy-Item -Path (Join-Path $root 'allow-firewall.cmd') `
+        -Destination (Join-Path $builds 'windows-x64') -Force
 
     $env:LOCALDROP_SERVER_BUILD = '1'
     flutter build windows --release --target lib\server_main.dart
