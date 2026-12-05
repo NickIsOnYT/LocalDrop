@@ -1533,7 +1533,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    final content = Scaffold(
       body: SafeArea(
         child: Column(
           children: [
@@ -1576,6 +1576,17 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
         ),
       ),
     );
+    if (!kIsWeb && Platform.isWindows) {
+      return DropTarget(
+        onDragDone: (details) {
+          unawaited(_handleDrop(details.files));
+        },
+        onDragEntered: (_) => setState(() => _isHovering = true),
+        onDragExited: (_) => setState(() => _isHovering = false),
+        child: content,
+      );
+    }
+    return content;
   }
 
   Widget _buildHeader() {
@@ -1748,12 +1759,12 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
           Text(
             _isHovering
                 ? 'Drop to add files or folders'
-                : 'Drop files or folders here',
+                : 'Drop files or folders anywhere',
             style: Theme.of(context).textTheme.titleMedium,
           ),
           const SizedBox(height: 5),
           const Text(
-            'Drop or choose files and folders',
+            'Drop anywhere in the window, or choose files and folders',
             style: TextStyle(color: Color(0xFFADB3B7), fontSize: 13),
           ),
           const SizedBox(height: 14),
@@ -1778,16 +1789,6 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       ),
     );
 
-    if (!kIsWeb && Platform.isWindows) {
-      return DropTarget(
-        onDragDone: (details) {
-          unawaited(_handleDrop(details.files));
-        },
-        onDragEntered: (_) => setState(() => _isHovering = true),
-        onDragExited: (_) => setState(() => _isHovering = false),
-        child: area,
-      );
-    }
     return area;
   }
 

@@ -2,7 +2,8 @@
 
 ### patchnotes (v1.0.3)
 - Missing destination folders are now created automatically, including nested folders from received folder transfers. (If a custom save folder or Android folder permission is unavailable, received files fall back to the default `LocalDrop Received` folder instead of failing the transfer.)
-- Added drag-and-drop support for folders.
+- Added drag-and-drop support for files and folders anywhere in the window.
+- Added folder transfer support.
 - Fixed an issue where the device name would not show up properly. (Again)
 - The incoming transfer dialog now shows who sent the file.
 - Fixed tapping a received-file notification on Android opening the app. (It opens the file now.)
