@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.Settings
+import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
@@ -27,7 +28,8 @@ class MainActivity : FlutterActivity() {
         val title: String,
         val body: String,
         val path: String?,
-        val folder: String?
+        val folder: String?,
+        val fileName: String?
     )
 
     private val channelName = "localdrop/platform"
@@ -42,16 +44,25 @@ class MainActivity : FlutterActivity() {
     private var notificationPermissionRequested = false
     private val pendingNotifications = mutableListOf<PendingNotification>()
     private var platformChannel: MethodChannel? = null
+    private var pendingOpenPath: String? = null
+    private var pendingOpenFolder: String? = null
+    private var pendingOpenFileName: String? = null
+    private var notificationTargetScheduled = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        openNotificationTarget(intent)
+        captureNotificationTarget(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        openNotificationTarget(intent)
+        captureNotificationTarget(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        flushNotificationTarget()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -122,6 +133,17 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun deviceName(): String {
+        // Prefer the name the user gave the device in Android settings. Older
+        // releases only read Build.MODEL, which some Android 7 builds leave
+        // blank, so the app fell back to the generic "Android device" label.
+        val configured = try {
+            Settings.Global.getString(contentResolver, "device_name")
+                ?.trim()
+                .orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        if (configured.isNotEmpty()) return configured
         val model = Build.MODEL?.trim().orEmpty()
         return if (model.isEmpty()) "Android device" else model
     }
@@ -164,13 +186,16 @@ class MainActivity : FlutterActivity() {
         val body = call.argument<String>("body")?.trim().orEmpty()
         val path = call.argument<String>("path")?.takeIf { it.isNotBlank() }
         val folder = call.argument<String>("folder")?.takeIf { it.isNotBlank() }
+        val fileName = call.argument<String>("fileName")?.takeIf { it.isNotBlank() }
         if (!hasNotificationPermission()) {
-            pendingNotifications.add(PendingNotification(title, body, path, folder))
+            pendingNotifications.add(
+                PendingNotification(title, body, path, folder, fileName)
+            )
             requestNotificationPermissionIfNeeded()
             result.success(false)
             return
         }
-        postNotification(title, body, path, folder)
+        postNotification(title, body, path, folder, fileName)
         result.success(true)
     }
 
@@ -178,14 +203,18 @@ class MainActivity : FlutterActivity() {
         title: String,
         body: String,
         path: String? = null,
-        folder: String? = null
+        folder: String? = null,
+        fileName: String? = null
     ) {
         ensureNotificationChannel()
         val notificationId = (System.currentTimeMillis() % Int.MAX_VALUE).toInt()
         val openIntent = Intent(this, MainActivity::class.java).apply {
+            action = "$packageName.OPEN_NOTIFICATION"
+            data = Uri.parse("localdrop://notification/$notificationId")
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             if (path != null) putExtra("openPath", path)
             if (folder != null) putExtra("openFolder", folder)
+            if (fileName != null) putExtra("openFileName", fileName)
         }
         val openApp = PendingIntent.getActivity(
             this,
@@ -213,53 +242,95 @@ class MainActivity : FlutterActivity() {
         )
     }
 
-    private fun openNotificationTarget(intent: Intent?) {
+    private fun captureNotificationTarget(intent: Intent?) {
         val path = intent?.getStringExtra("openPath") ?: return
         intent.removeExtra("openPath")
-        val folder = intent.getStringExtra("openFolder")
+        pendingOpenPath = path
+        pendingOpenFolder = intent.getStringExtra("openFolder")
         intent.removeExtra("openFolder")
-        val folderIntent = contentFolderIntent(path, folder)
-        if (folderIntent != null) {
-            try {
-                startActivity(folderIntent)
-                return
-            } catch (_: Exception) {
-                // Fall back to opening the file itself.
-            }
+        pendingOpenFileName = intent.getStringExtra("openFileName")
+        intent.removeExtra("openFileName")
+        flushNotificationTarget()
+    }
+
+    private fun flushNotificationTarget() {
+        val path = pendingOpenPath ?: return
+        val folder = pendingOpenFolder
+        val fileName = pendingOpenFileName
+        pendingOpenPath = null
+        pendingOpenFolder = null
+        pendingOpenFileName = null
+        if (notificationTargetScheduled) return
+        notificationTargetScheduled = true
+        window.decorView.post {
+            notificationTargetScheduled = false
+            openNotificationTarget(path, folder, fileName)
         }
-        val fileIntent = fileIntent(path) ?: return
-        try {
-            startActivity(fileIntent)
-        } catch (_: Exception) {
-            // There may be no app that can open this file.
+    }
+
+    private fun openNotificationTarget(
+        path: String,
+        folder: String?,
+        fileName: String?
+    ) {
+        // Open the received file first. If no viewer accepts it, reveal the
+        // folder that contains it instead of silently leaving only the app.
+        val file = fileIntent(path, fileName)
+        if (file != null && startActivitySafely(file)) return
+        val contentFolder = contentFolderIntent(path, folder)
+        if (contentFolder != null && startActivitySafely(contentFolder)) return
+        Log.w("LocalDrop", "No app could open the received item at $path")
+    }
+
+    private fun startActivitySafely(intent: Intent): Boolean {
+        return try {
+            startActivity(intent)
+            true
+        } catch (error: Exception) {
+            Log.w("LocalDrop", "Could not launch ${intent.action}", error)
+            false
         }
     }
 
     private fun contentFolderIntent(path: String, folder: String?): Intent? {
         if (!path.startsWith("content://")) return null
-        val tree = folder?.takeIf { it.startsWith("content://") } ?: return null
         return try {
-            val treeUri = Uri.parse(tree)
-            val documentUri = DocumentsContract.buildDocumentUriUsingTree(
-                treeUri,
-                DocumentsContract.getTreeDocumentId(treeUri)
+            val fileUri = Uri.parse(path)
+            val treeUri = Uri.parse(
+                folder?.takeIf { it.startsWith("content://") } ?: path
             )
+            val documentId = DocumentsContract.getDocumentId(fileUri)
+            val parentId = documentId.substringBeforeLast('/', "")
+            val parentUri = if (parentId.isNotEmpty()) {
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, parentId)
+            } else {
+                DocumentsContract.buildDocumentUriUsingTree(
+                    treeUri,
+                    DocumentsContract.getTreeDocumentId(treeUri)
+                )
+            }
             Intent(Intent.ACTION_VIEW)
                 .setDataAndType(
-                    documentUri,
+                    parentUri,
                     DocumentsContract.Document.MIME_TYPE_DIR
                 )
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        } catch (_: Exception) {
+                .addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+        } catch (error: Exception) {
+            Log.w("LocalDrop", "Could not open the folder for $path", error)
             null
         }
     }
 
-    private fun fileIntent(path: String): Intent? {
+    private fun fileIntent(path: String, fileName: String?): Intent? {
         return try {
             val uri = Uri.parse(path)
             if (uri.scheme == "content") {
-                val mime = contentResolver.getType(uri) ?: "*/*"
+                val mime = contentResolver.getType(uri)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: mimeTypeFor(fileName ?: uri.lastPathSegment.orEmpty())
                 return Intent(Intent.ACTION_VIEW)
                     .setDataAndType(uri, mime)
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -275,11 +346,14 @@ class MainActivity : FlutterActivity() {
                 "$packageName.fileprovider",
                 file
             )
-            val mime = contentResolver.getType(shared) ?: mimeTypeFor(file.name)
+            val mime = contentResolver.getType(shared)
+                ?.takeIf { it.isNotBlank() }
+                ?: mimeTypeFor(fileName ?: file.name)
             Intent(Intent.ACTION_VIEW)
                 .setDataAndType(shared, mime)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            Log.w("LocalDrop", "Could not open the received file $path", error)
             null
         }
     }
@@ -538,7 +612,8 @@ class MainActivity : FlutterActivity() {
                 notification.title,
                 notification.body,
                 notification.path,
-                notification.folder
+                notification.folder,
+                notification.fileName
             )
         }
     }

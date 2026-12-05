@@ -25,7 +25,13 @@ class TransferNotifications {
 
   static Future<void> _initializeWindows() async {
     if (_windowsInitialized) return;
-    await localNotifier.setup(appName: 'LocalDrop');
+    await localNotifier.setup(
+      appName: 'LocalDrop',
+      // The package default (requireCreate) creates a Start Menu shortcut
+      // just to register the AppUserModelID for toast notifications. Register
+      // the AUMI without creating or modifying anything in the Start Menu.
+      shortcutPolicy: ShortcutPolicy.ignore,
+    );
     _windowsInitialized = true;
   }
 
@@ -43,6 +49,7 @@ class TransferNotifications {
     required String body,
     String? path,
     String? folder,
+    String? fileName,
     VoidCallback? onActivate,
   }) async {
     if (kIsWeb) return;
@@ -71,6 +78,7 @@ class TransferNotifications {
           'body': body,
           'path': ?path,
           'folder': ?folder,
+          'fileName': ?fileName,
         });
       }
     } on Object {

@@ -25,7 +25,7 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen>
-    with tray.TrayListener, window.WindowListener {
+    with tray.TrayListener, window.WindowListener, WidgetsBindingObserver {
   static const MethodChannel _platformChannel = MethodChannel(
     'localdrop/platform',
   );
@@ -62,6 +62,9 @@ class _HomeScreenState extends State<HomeScreen>
   TransferProgress? _receiveProgress;
   TransferCancellation? _receiveCancellation;
   String _deviceName = _defaultDeviceName;
+  bool _deviceNameCustomized = false;
+  bool _settingsLoaded = false;
+  final Completer<void> _settingsReady = Completer<void>();
   int _transferPort = 45821;
   bool _autoTransferPort = true;
   bool? _firewallAllowed;
@@ -100,9 +103,15 @@ class _HomeScreenState extends State<HomeScreen>
     return _defaultDeviceName;
   }
 
+  bool _isPlaceholderDeviceName(String name) {
+    if (!kIsWeb && Platform.isAndroid) return name == 'Android device';
+    return false;
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     if (!kIsWeb && Platform.isWindows) {
       tray.trayManager.addListener(this);
       window.windowManager.addListener(this);
@@ -119,7 +128,12 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _initialize() async {
-    await _loadSettings();
+    try {
+      await _loadSettings();
+    } finally {
+      _settingsLoaded = true;
+      if (!_settingsReady.isCompleted) _settingsReady.complete();
+    }
     // The service can be constructed during the first build, before settings
     // finish loading, so push the saved name in explicitly.
     _service.setDeviceName(_deviceName);
@@ -151,9 +165,26 @@ class _HomeScreenState extends State<HomeScreen>
         _startOnStartup = settings['startOnStartup'] == true;
         _startInTray = settings['startInTray'] == true;
         final deviceName = settings['deviceName'];
-        _deviceName = deviceName is String && deviceName.trim().isNotEmpty
-            ? deviceName.trim()
-            : await _platformDefaultDeviceName();
+        final savedName = deviceName is String ? deviceName.trim() : '';
+        final hasSavedName =
+            savedName.isNotEmpty && !_isPlaceholderDeviceName(savedName);
+        if (hasSavedName && settings['deviceNameCustomized'] == true) {
+          _deviceName = savedName;
+          _deviceNameCustomized = true;
+        } else {
+          // Always ask the platform for its current name when the user has not
+          // chosen one in LocalDrop. This picks up the Android system name and
+          // replaces any generic fallback persisted by older builds.
+          final platformName = await _platformDefaultDeviceName();
+          if (hasSavedName && savedName != platformName) {
+            // Preserve a name saved by a version that predates the flag.
+            _deviceName = savedName;
+            _deviceNameCustomized = true;
+          } else {
+            _deviceName = platformName;
+            _deviceNameCustomized = false;
+          }
+        }
         final transferPort = settings['transferPort'];
         _transferPort =
             transferPort is int && transferPort >= 1 && transferPort <= 65535
@@ -200,11 +231,15 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _saveSettings() async {
+    if (!_settingsLoaded) {
+      await _settingsReady.future;
+    }
     try {
       final file = await _settingsFile();
       await file.writeAsString(
         jsonEncode({
           'deviceName': _deviceName,
+          'deviceNameCustomized': _deviceNameCustomized,
           'transferPort': _transferPort,
           'autoTransferPort': _autoTransferPort,
           'unattendedTransfers': _unattendedTransfers,
@@ -245,10 +280,14 @@ class _HomeScreenState extends State<HomeScreen>
       _showMessage('Enter a device name.');
       return;
     }
-    if (name == _deviceName) return;
-    setState(() => _deviceName = name);
-    _deviceNameController.text = name;
+    // Always push the name to the service, even when the UI value is already
+    // up to date. This keeps discovery in sync after a settings reload.
     _service.setDeviceName(name);
+    _deviceNameCustomized = true;
+    if (name != _deviceName) {
+      setState(() => _deviceName = name);
+    }
+    _deviceNameController.text = name;
     await _saveSettings();
     _showMessage('Device name updated to $name.');
   }
@@ -803,6 +842,23 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   }
 
   @override
+  void onWindowFocus() {
+    unawaited(_service.ensureDiscovery());
+  }
+
+  @override
+  void onWindowRestore() {
+    unawaited(_service.ensureDiscovery());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_service.ensureDiscovery());
+    }
+  }
+
+  @override
   void onWindowClose() {
     if (_runInBackground) {
       // Keep advertising right away so hidden windows do not look offline
@@ -842,7 +898,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     }
     await window.windowManager.show();
     await window.windowManager.focus();
-    _service.refreshPresence();
+    unawaited(_service.ensureDiscovery());
   }
 
   Future<void> _exitApplication() async {
@@ -866,7 +922,21 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   Future<void> _retryService() async {
     if (!mounted) return;
     setState(() => _serviceError = null);
-    await _startService();
+    try {
+      if (_service.hasServer) {
+        // Rebind discovery without tearing down the transfer server, so an
+        // in-flight transfer is not interrupted.
+        await _service.ensureDiscovery();
+      } else {
+        await _service.restart(port: _autoTransferPort ? 0 : _transferPort);
+      }
+      _serviceError = null;
+    } on SocketException catch (error) {
+      _serviceError = error.message;
+    } catch (error) {
+      _serviceError = error.toString();
+    }
+    if (mounted) setState(() {});
   }
 
   Future<bool> _confirmIncomingTransfer(IncomingTransfer transfer) async {
@@ -906,13 +976,12 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
                   displayName,
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
-                const SizedBox(height: 8),
-                Text(
-                  '${_formatBytes(transfer.size)} · '
-                  '${transfer.senderName ?? transfer.senderAddress}',
-                ),
+                const SizedBox(height: 6),
+                Text('From $sender'),
+                const SizedBox(height: 4),
+                Text(_formatBytes(transfer.size)),
                 const SizedBox(height: 12),
-                const Text('Save this file to LocalDrop Received?'),
+                const Text('Save this item to LocalDrop Received?'),
               ],
             ),
             actions: [
@@ -986,6 +1055,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
         body: '${file.fileName} was saved.',
         path: file.path,
         folder: file.folder,
+        fileName: file.fileName,
       ),
     );
     if (!mounted) return;
@@ -1445,6 +1515,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     if (!kIsWeb && Platform.isWindows) {
       tray.trayManager.removeListener(this);
       window.windowManager.removeListener(this);
@@ -1743,6 +1814,15 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
           initialData: const [],
           builder: (context, snapshot) {
             final devices = snapshot.data ?? const <NearbyDevice>[];
+            final discoveryError = _service.discoveryError;
+            if (discoveryError != null && _serviceError == null) {
+              return _MessageCard(
+                icon: Icons.wifi_off_rounded,
+                message: 'Discovery is not working: $discoveryError',
+                actionLabel: 'Try again',
+                onAction: _retryService,
+              );
+            }
             if (devices.isEmpty) {
               return const _MessageCard(
                 icon: Icons.devices_other_outlined,

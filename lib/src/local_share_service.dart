@@ -115,6 +115,16 @@ class LocalShareService {
   int _preferredTransferPort = _defaultTransferPort;
   int _transferPort = _defaultTransferPort;
   bool _discoveryRecoveryInProgress = false;
+  bool _serverRecoveryInProgress = false;
+  bool _healthCheckInProgress = false;
+  bool _started = false;
+  DateTime _lastDiscoveryRecoveryAt = DateTime.fromMillisecondsSinceEpoch(0);
+  String _interfaceSignature = '';
+  List<InternetAddress> _broadcastAddresses = [
+    InternetAddress('255.255.255.255'),
+  ];
+  DateTime _lastBeaconAt = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime? _lastDatagramAt;
 
   /// The TCP port the transfer server is actually listening on.
   int get transferPort => _transferPort;
@@ -166,6 +176,7 @@ class LocalShareService {
   RawDatagramSocket? _discoverySocket;
   Timer? _beaconTimer;
   Timer? _cleanupTimer;
+  Timer? _healthTimer;
   Timer? _serverTimer;
   ServerPreset? _serverPreset;
   bool _serverEnabled = false;
@@ -173,12 +184,15 @@ class LocalShareService {
   String _serverMode = 'discovery';
   bool _disposed = false;
   String? _lastError;
+  String? _discoveryError;
   String? _serverError;
 
   Stream<List<NearbyDevice>> get devices => _devicesController.stream;
   String? get lastError => _lastError;
+  String? get discoveryError => _discoveryError;
   String? get serverError => _serverError;
   bool get isRunning => _server != null && _discoverySocket != null;
+  bool get hasServer => _server != null;
 
   Future<void> start({int? port}) async {
     if (isRunning) return;
@@ -187,39 +201,23 @@ class LocalShareService {
     }
 
     try {
-      try {
-        _server = await HttpServer.bind(
-          InternetAddress.anyIPv4,
-          _preferredTransferPort,
-        );
-      } on SocketException {
-        // Another program (or a second copy of this app) may already be using
-        // the preferred port. Let the OS choose one instead of failing to
-        // start discovery and transfers entirely.
-        _server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
-      }
-      _transferPort = _server!.port;
-      _server!.listen(
-        _handleRequest,
-        onError: (Object error, StackTrace stackTrace) {
-          _setError(error);
-        },
-      );
-      _discoverySocket = await RawDatagramSocket.bind(
+      final server = await _bindServer();
+      _server = server;
+      _transferPort = server.port;
+      _attachServer(server);
+      final socket = await RawDatagramSocket.bind(
         InternetAddress.anyIPv4,
         _discoveryPort,
         reuseAddress: true,
       );
-      _discoverySocket!
-        ..broadcastEnabled = true
-        ..listen(
-          _handleSocketEvent,
-          onError: (Object error, StackTrace stackTrace) {
-            _setError(error);
-          },
-        );
+      _discoverySocket = socket;
+      _attachDiscoverySocket(socket);
 
       _lastError = null;
+      _discoveryError = null;
+      _lastDatagramAt = DateTime.now();
+      _interfaceSignature = await _networkSignature();
+      _broadcastAddresses = await _currentBroadcastAddresses();
       _beaconTimer = Timer.periodic(
         const Duration(seconds: 2),
         (_) => _broadcastPresence(),
@@ -228,6 +226,11 @@ class LocalShareService {
         const Duration(seconds: 3),
         (_) => _removeStaleDevices(),
       );
+      _healthTimer = Timer.periodic(
+        const Duration(seconds: 8),
+        (_) => unawaited(_checkHealth()),
+      );
+      _started = true;
       _broadcastPresence();
     } catch (error) {
       await _closeNetworkResources();
@@ -236,9 +239,86 @@ class LocalShareService {
     }
   }
 
+  Future<HttpServer> _bindServer() async {
+    try {
+      return await HttpServer.bind(
+        InternetAddress.anyIPv4,
+        _preferredTransferPort,
+      );
+    } on SocketException {
+      // Another program (or a second copy of this app) may already be using
+      // the preferred port. Let the OS choose one instead of failing to start
+      // discovery and transfers entirely.
+      return await HttpServer.bind(InternetAddress.anyIPv4, 0);
+    }
+  }
+
+  void _attachServer(HttpServer server) {
+    server.listen(
+      _handleRequest,
+      onError: (Object error, StackTrace stackTrace) {
+        _setError(error);
+        if (identical(_server, server)) {
+          _server = null;
+          _scheduleServerRecovery();
+        }
+      },
+      onDone: () {
+        if (identical(_server, server)) {
+          _server = null;
+          _scheduleServerRecovery();
+        }
+      },
+    );
+  }
+
+  void _scheduleServerRecovery() {
+    unawaited(Future<void>.delayed(const Duration(seconds: 1), _recoverServer));
+  }
+
+  Future<void> _recoverServer() async {
+    if (_disposed || !_started || _serverRecoveryInProgress) return;
+    _serverRecoveryInProgress = true;
+    try {
+      final previous = _server;
+      _server = null;
+      await previous?.close(force: true);
+      final server = await _bindServer();
+      _server = server;
+      _transferPort = server.port;
+      _attachServer(server);
+      _lastError = null;
+      _broadcastPresence();
+    } on Object catch (error) {
+      _setError(error);
+    } finally {
+      _serverRecoveryInProgress = false;
+    }
+  }
+
   /// Sends an immediate presence beacon, for example after the window hides.
   void refreshPresence() {
     _broadcastPresence();
+  }
+
+  /// Re-checks the network and rebinds discovery when the app resumes, the
+  /// window is restored, or the adapter changed while the app was idle.
+  Future<void> ensureDiscovery() async {
+    if (_disposed || !_started) return;
+    final changed = await _refreshNetworkState();
+    if (!changed) {
+      final needsRebind =
+          _discoverySocket == null ||
+          _lastDatagramAt == null ||
+          DateTime.now().difference(_lastDatagramAt!) >
+              const Duration(seconds: 8);
+      if (needsRebind) {
+        await _recoverDiscoverySocket();
+      } else {
+        _broadcastPresence();
+      }
+    }
+    if (_server == null) await _recoverServer();
   }
 
   void configureServer({required bool enabled, ServerPreset? preset}) {
@@ -974,11 +1054,16 @@ class LocalShareService {
     _publishDevices();
   }
 
-  void _handleSocketEvent(RawSocketEvent event) {
+  void _handleSocketEvent(RawDatagramSocket socket, RawSocketEvent event) {
+    if (event == RawSocketEvent.closed) {
+      if (identical(_discoverySocket, socket)) {
+        _discoverySocket = null;
+        _scheduleDiscoveryRecovery();
+      }
+      return;
+    }
     if (event != RawSocketEvent.read) return;
 
-    final socket = _discoverySocket;
-    if (socket == null) return;
     Datagram? datagram;
     while ((datagram = socket.receive()) != null) {
       _handleDatagram(datagram!);
@@ -1011,6 +1096,7 @@ class LocalShareService {
         return;
       }
 
+      _lastDatagramAt = DateTime.now();
       _knownDevices[id] = NearbyDevice(
         id: id,
         name: name,
@@ -1045,19 +1131,29 @@ class LocalShareService {
   }
 
   void _broadcastPresence() {
+    if (!_started) return;
     final socket = _discoverySocket;
-    if (socket == null) return;
-
-    try {
-      socket.send(
-        _presencePayload(),
-        InternetAddress('255.255.255.255'),
-        _discoveryPort,
-      );
-    } on SocketException catch (error) {
-      _setError(error);
+    if (socket == null) {
       unawaited(_recoverDiscoverySocket());
+      return;
     }
+
+    final payload = _presencePayload();
+    var sent = false;
+    Object? lastError;
+    for (final address in _broadcastAddresses) {
+      try {
+        if (socket.send(payload, address, _discoveryPort) > 0) {
+          sent = true;
+        }
+      } on Object catch (error) {
+        lastError = error;
+      }
+    }
+    _lastBeaconAt = DateTime.now();
+    if (sent) return;
+    if (lastError != null) _setError(lastError);
+    unawaited(_recoverDiscoverySocket());
   }
 
   void _sendPresenceTo(InternetAddress address, int port) {
@@ -1065,39 +1161,155 @@ class LocalShareService {
     if (socket == null) return;
     try {
       socket.send(_presencePayload(reply: true), address, port);
-    } on SocketException catch (error) {
+    } on Object catch (error) {
       _setError(error);
       unawaited(_recoverDiscoverySocket());
     }
   }
 
+  Future<bool> _refreshNetworkState() async {
+    final signature = await _networkSignature();
+    if (signature == _interfaceSignature) return false;
+    _interfaceSignature = signature;
+    _broadcastAddresses = await _currentBroadcastAddresses();
+    await _recoverDiscoverySocket();
+    return true;
+  }
+
+  Future<void> _checkHealth() async {
+    if (_disposed || _healthCheckInProgress) return;
+    _healthCheckInProgress = true;
+    try {
+      final changed = await _refreshNetworkState();
+      if (changed) return;
+      if (_discoverySocket == null) {
+        await _recoverDiscoverySocket();
+      } else if (DateTime.now().difference(_lastBeaconAt) >
+          const Duration(seconds: 8)) {
+        _broadcastPresence();
+      }
+      final lastDatagram = _lastDatagramAt;
+      if (lastDatagram != null &&
+          DateTime.now().difference(lastDatagram) >
+              const Duration(seconds: 30)) {
+        // Peers stopped arriving even though the beacon is still sending. This
+        // happens when the UDP socket goes stale after sleep or when another
+        // process starts sharing the discovery port; rebinding reclaims it.
+        await _recoverDiscoverySocket();
+      }
+      if (_server == null) await _recoverServer();
+    } finally {
+      _healthCheckInProgress = false;
+    }
+  }
+
+  Future<String> _networkSignature() async {
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+      );
+      final parts = <String>[];
+      for (final interface in interfaces) {
+        final addresses =
+            interface.addresses
+                .map((address) => '${address.address}/${address.prefixLength}')
+                .toList()
+              ..sort();
+        parts.add(
+          '${interface.index}:${interface.name}:${addresses.join(',')}',
+        );
+      }
+      parts.sort();
+      return parts.join('|');
+    } on Object {
+      return '';
+    }
+  }
+
+  Future<List<InternetAddress>> _currentBroadcastAddresses() async {
+    final addresses = <String, InternetAddress>{
+      '255.255.255.255': InternetAddress('255.255.255.255'),
+    };
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+      );
+      for (final interface in interfaces) {
+        for (final address in interface.addresses) {
+          final broadcast = address.broadcast;
+          if (broadcast != null) {
+            addresses[broadcast.address] = broadcast;
+          }
+        }
+      }
+    } on Object {
+      // Keep the limited broadcast address when interfaces cannot be listed.
+    }
+    return addresses.values.toList(growable: false);
+  }
+
   Future<void> _recoverDiscoverySocket() async {
-    if (_disposed || _discoveryRecoveryInProgress) return;
+    if (_disposed || !_started || _discoveryRecoveryInProgress) return;
+    final now = DateTime.now();
+    if (now.difference(_lastDiscoveryRecoveryAt) < const Duration(seconds: 2)) {
+      // Avoid hammering bind() when the port is held by another process. The
+      // beacon timer retries shortly, and the health check retries later.
+      return;
+    }
+    _lastDiscoveryRecoveryAt = now;
     _discoveryRecoveryInProgress = true;
     try {
-      _discoverySocket?.close();
+      final previous = _discoverySocket;
       _discoverySocket = null;
+      previous?.close();
       final socket = await RawDatagramSocket.bind(
         InternetAddress.anyIPv4,
         _discoveryPort,
         reuseAddress: true,
       );
-      socket
-        ..broadcastEnabled = true
-        ..listen(
-          _handleSocketEvent,
-          onError: (Object error, StackTrace stackTrace) {
-            _setError(error);
-          },
-        );
       _discoverySocket = socket;
+      _attachDiscoverySocket(socket);
       _lastError = null;
+      _discoveryError = null;
+      // Give the freshly bound socket a grace period before the health check
+      // decides it has gone stale and rebinds it again.
+      _lastDatagramAt = DateTime.now();
       _broadcastPresence();
-    } on SocketException catch (error) {
+    } on Object catch (error) {
       _setError(error);
+      _discoveryError = error.toString();
+      _publishDevices();
     } finally {
       _discoveryRecoveryInProgress = false;
     }
+  }
+
+  void _attachDiscoverySocket(RawDatagramSocket socket) {
+    socket
+      ..broadcastEnabled = true
+      ..listen(
+        (event) => _handleSocketEvent(socket, event),
+        onError: (Object error, StackTrace stackTrace) {
+          _setError(error);
+          if (identical(_discoverySocket, socket)) {
+            _discoverySocket = null;
+            socket.close();
+            _scheduleDiscoveryRecovery();
+          }
+        },
+        onDone: () {
+          if (identical(_discoverySocket, socket)) {
+            _discoverySocket = null;
+            _scheduleDiscoveryRecovery();
+          }
+        },
+      );
+  }
+
+  void _scheduleDiscoveryRecovery() {
+    unawaited(
+      Future<void>.delayed(const Duration(seconds: 1), _recoverDiscoverySocket),
+    );
   }
 
   void _removeStaleDevices() {
@@ -1346,8 +1558,8 @@ class LocalShareService {
         relativeDirectory = segments.join(Platform.pathSeparator);
       }
     }
-    final destination = saveDirectory();
-    final isAndroidTree = destination?.startsWith('content://') ?? false;
+    var destination = saveDirectory();
+    var isAndroidTree = destination?.startsWith('content://') ?? false;
     final stagingDirectory = isAndroidTree
         ? await getTemporaryDirectory()
         : null;
@@ -1356,11 +1568,24 @@ class LocalShareService {
     var savedPath = '';
     var savedFolder = '';
     try {
-      outputFile = await _createOutputFile(
-        safeName,
-        destination: stagingDirectory?.path ?? destination,
-        relativeDirectory: isAndroidTree ? null : relativeDirectory,
-      );
+      try {
+        outputFile = await _createOutputFile(
+          safeName,
+          destination: stagingDirectory?.path ?? destination,
+          relativeDirectory: isAndroidTree ? null : relativeDirectory,
+        );
+      } on FileSystemException {
+        // The configured save folder was deleted or is no longer writable.
+        // Recreate it in the default location rather than failing the whole
+        // transfer.
+        if (destination == null) rethrow;
+        destination = null;
+        isAndroidTree = false;
+        outputFile = await _createOutputFile(
+          safeName,
+          relativeDirectory: relativeDirectory,
+        );
+      }
       sink = outputFile.openWrite();
       var receivedBytes = 0;
       onProgress?.call(
@@ -1395,18 +1620,32 @@ class LocalShareService {
       savedPath = outputFile.path;
       savedFolder = outputFile.parent.path;
       if (isAndroidTree) {
-        savedPath =
-            await _platformChannel.invokeMethod<String>('saveFileToTree', {
-              'treeUri': destination,
-              'sourcePath': outputFile.path,
-              'fileName': safeName,
-              'relativeDirectory': relativeDirectory,
-            }) ??
-            (throw const FileSystemException(
-              'Android did not return the saved file location.',
-            ));
-        savedFolder = destination ?? savedFolder;
-        await outputFile.delete();
+        try {
+          savedPath =
+              await _platformChannel.invokeMethod<String>('saveFileToTree', {
+                'treeUri': destination,
+                'sourcePath': outputFile.path,
+                'fileName': safeName,
+                'relativeDirectory': relativeDirectory,
+              }) ??
+              (throw const FileSystemException(
+                'Android did not return the saved file location.',
+              ));
+          savedFolder = destination ?? savedFolder;
+          await outputFile.delete();
+        } on PlatformException {
+          // The selected Android folder was removed or its permission was
+          // revoked. Keep the received file in the default app folder so the
+          // transfer still succeeds.
+          final fallback = await _createOutputFile(
+            safeName,
+            relativeDirectory: relativeDirectory,
+          );
+          await outputFile.copy(fallback.path);
+          await outputFile.delete();
+          savedPath = fallback.path;
+          savedFolder = fallback.parent.path;
+        }
       }
     } catch (error) {
       try {
@@ -1439,13 +1678,15 @@ class LocalShareService {
         destination ??
         '${(await getApplicationDocumentsDirectory()).path}'
             '${Platform.pathSeparator}LocalDrop Received';
-    var directory = Directory(defaultPath);
+    final base = Directory(defaultPath);
+    await _ensureDirectory(base);
+    var directory = base;
     if (relativeDirectory != null && relativeDirectory.isNotEmpty) {
       directory = Directory(
-        '${directory.path}${Platform.pathSeparator}$relativeDirectory',
+        '${base.path}${Platform.pathSeparator}$relativeDirectory',
       );
+      await _ensureDirectory(directory);
     }
-    await directory.create(recursive: true);
 
     final dot = fileName.lastIndexOf('.');
     final stem = dot > 0 ? fileName.substring(0, dot) : fileName;
@@ -1459,19 +1700,39 @@ class LocalShareService {
     return file;
   }
 
+  /// Creates [directory] and every missing parent. Some platforms report a
+  /// failure when a parent is removed while the receive is starting, so retry
+  /// once from the nearest existing ancestor.
+  Future<void> _ensureDirectory(Directory directory) async {
+    try {
+      await directory.create(recursive: true);
+    } on FileSystemException {
+      final parent = directory.parent;
+      if (parent.path != directory.path && !await parent.exists()) {
+        await _ensureDirectory(parent);
+      }
+      await directory.create(recursive: true);
+    }
+  }
+
   void _setError(Object error) {
     _lastError = error.toString();
   }
 
   Future<void> _closeNetworkResources() async {
+    _started = false;
     _beaconTimer?.cancel();
     _cleanupTimer?.cancel();
+    _healthTimer?.cancel();
     _beaconTimer = null;
     _cleanupTimer = null;
-    _discoverySocket?.close();
+    _healthTimer = null;
+    final socket = _discoverySocket;
     _discoverySocket = null;
-    await _server?.close(force: true);
+    socket?.close();
+    final server = _server;
     _server = null;
+    await server?.close(force: true);
   }
 
   Future<void> dispose() async {
