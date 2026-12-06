@@ -64,6 +64,10 @@ try {
     }
     Copy-WindowsRelease -OutputDirectory 'server-windows-x64' `
         -ExecutableName 'LocalDrop-Server.exe'
+    Copy-Item -Path (Join-Path $root 'allow-firewall-server.ps1') `
+        -Destination (Join-Path $builds 'server-windows-x64') -Force
+    Copy-Item -Path (Join-Path $root 'allow-firewall-server.cmd') `
+        -Destination (Join-Path $builds 'server-windows-x64') -Force
 
     flutter build apk --release --target-platform android-arm,android-arm64 --split-per-abi
     if ($LASTEXITCODE -ne 0) {

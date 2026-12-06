@@ -32,13 +32,16 @@ class _ServerScreenState extends State<ServerScreen>
   );
   final TextEditingController _accessKeyController = TextEditingController();
   final TextEditingController _addressController = TextEditingController();
+  final TextEditingController _serverLabelController = TextEditingController();
   bool _isRunning = false;
   bool _relayMode = true;
   bool _allowInternet = false;
   bool _runInTray = false;
   bool _startOnStartup = false;
   bool _isLoading = true;
+  bool? _firewallAllowed;
   String _accessKey = '';
+  String _serverLabel = '';
   String? _certificatePath;
   String? _privateKeyPath;
   String? _localAddress;
@@ -100,6 +103,10 @@ class _ServerScreenState extends State<ServerScreen>
         final accessKey = decoded['accessKey'];
         final certificatePath = decoded['certificatePath'];
         final privateKeyPath = decoded['privateKeyPath'];
+        final serverLabel = decoded['serverLabel'];
+        _serverLabel = serverLabel is String
+            ? serverLabel.trim()
+            : Platform.localHostname;
         if (port is int && port >= 1 && port <= 65535) {
           _portController.text = '$port';
         }
@@ -114,8 +121,10 @@ class _ServerScreenState extends State<ServerScreen>
         _privateKeyPath = privateKeyPath is String ? privateKeyPath : null;
       } else {
         _accessKey = _generateKey();
+        _serverLabel = Platform.localHostname;
       }
       _accessKeyController.text = _accessKey;
+      _serverLabelController.text = _serverLabel;
       await _saveSettings();
     } on FileSystemException catch (error) {
       _error = 'Could not load server settings: $error';
@@ -135,6 +144,7 @@ class _ServerScreenState extends State<ServerScreen>
           'allowInternet': _allowInternet,
           'runInTray': _runInTray,
           'startOnStartup': _startOnStartup,
+          'serverLabel': _serverLabel,
           'accessKey': _accessKey,
           'certificatePath': _certificatePath,
           'privateKeyPath': _privateKeyPath,
@@ -376,6 +386,248 @@ class _ServerScreenState extends State<ServerScreen>
     await _saveSettings();
   }
 
+  Future<void> _saveServerLabel() async {
+    final label = _serverLabelController.text.trim();
+    setState(() => _serverLabel = label);
+    _serverLabelController.text = label;
+    await _saveSettings();
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _runFirewallHelper() async {
+    if (kIsWeb || !Platform.isWindows) return;
+    File? logFile;
+    try {
+      final temp = await getTemporaryDirectory();
+      final script = File(
+        '${temp.path}${Platform.pathSeparator}'
+        'localdrop-server-allow-firewall.ps1',
+      );
+      await script.writeAsString(_serverFirewallScript);
+      logFile = File(
+        '${temp.path}${Platform.pathSeparator}'
+        'localdrop-server-firewall.log',
+      );
+      try {
+        if (await logFile.exists()) await logFile.delete();
+      } on FileSystemException {
+        // A stale log is harmless; the helper overwrites it.
+      }
+
+      String psSingle(String value) => "'${value.replaceAll("'", "''")}'";
+      final argumentList = [
+        psSingle('-NoProfile'),
+        psSingle('-ExecutionPolicy'),
+        psSingle('Bypass'),
+        psSingle('-File'),
+        psSingle('"${script.path}"'),
+        psSingle('-ExecutablePath'),
+        psSingle('"${Platform.resolvedExecutable}"'),
+      ].join(',');
+      final command =
+          r'$p = Start-Process -FilePath powershell.exe -Verb RunAs '
+          '-Wait -PassThru -ArgumentList @($argumentList); '
+          r'exit $p.ExitCode';
+
+      final result = await Process.run('powershell.exe', [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        command,
+      ]);
+      if (!mounted) return;
+      if (result.exitCode == 0) {
+        _showMessage('Windows Firewall now allows LocalDrop Server.');
+      } else {
+        var detail = '';
+        try {
+          if (await logFile.exists()) {
+            detail = (await logFile.readAsString()).trim();
+          }
+        } on FileSystemException {
+          // Fall back to the launcher's stderr.
+        }
+        if (detail.isEmpty) detail = '${result.stderr}'.trim();
+        _showMessage(
+          detail.isEmpty
+              ? 'The firewall helper did not finish (exit ${result.exitCode}). '
+                    'The elevation prompt may have been cancelled.'
+              : 'The firewall helper failed: $detail',
+        );
+      }
+    } on ProcessException catch (error) {
+      _showMessage('Could not launch the firewall helper: ${error.message}');
+    } on FileSystemException catch (error) {
+      _showMessage('Could not prepare the firewall helper: ${error.message}');
+    }
+  }
+
+  Future<bool> _checkFirewallAllowed() async {
+    if (kIsWeb || !Platform.isWindows) {
+      _firewallAllowed = false;
+      return false;
+    }
+    try {
+      String psSingle(String value) => "'${value.replaceAll("'", "''")}'";
+      final command =
+          r'''
+$exe = __EXE__;
+$rules = Get-NetFirewallApplicationFilter -Program $exe -ErrorAction SilentlyContinue |
+    ForEach-Object { $_ | Get-NetFirewallRule };
+$allowed = @($rules | Where-Object {
+    $_.Direction -eq 'Inbound' -and
+    $_.Action -eq 'Allow' -and
+    $_.Enabled -eq $true -and
+    ($_.Profile -match 'Private|Domain|Any')
+});
+if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
+'''
+              .replaceFirst('__EXE__', psSingle(Platform.resolvedExecutable));
+      final result = await Process.run('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        command,
+      ]);
+      final allowed =
+          result.exitCode == 0 && '${result.stdout}'.contains('ALLOWED');
+      _firewallAllowed = allowed;
+      return allowed;
+    } on Object {
+      _firewallAllowed = false;
+      return false;
+    }
+  }
+
+  Future<void> _showSettings() async {
+    final isWindows = _supportsDesktopOptions;
+    var firewallCheckStarted = false;
+    if (isWindows) _firewallAllowed = null;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          if (isWindows && !firewallCheckStarted) {
+            firewallCheckStarted = true;
+            unawaited(() async {
+              await _checkFirewallAllowed();
+              if (context.mounted) setDialogState(() {});
+            }());
+          }
+          return AlertDialog(
+            constraints: isWindows
+                ? const BoxConstraints.tightFor(width: 560)
+                : const BoxConstraints(maxWidth: 520),
+            title: const Text('Settings'),
+            content: SizedBox(
+              width: double.maxFinite,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Text('Server label'),
+                    const SizedBox(height: 6),
+                    TextField(
+                      controller: _serverLabelController,
+                      textInputAction: TextInputAction.done,
+                      onSubmitted: (_) async {
+                        await _saveServerLabel();
+                        if (context.mounted) setDialogState(() {});
+                      },
+                      decoration: const InputDecoration(
+                        helperText: 'Shown under the LocalDrop Server title.',
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: OutlinedButton(
+                        onPressed: () async {
+                          await _saveServerLabel();
+                          if (context.mounted) setDialogState(() {});
+                        },
+                        child: const Text('Update label'),
+                      ),
+                    ),
+                    if (_supportsDesktopOptions) ...[
+                      const Divider(height: 28),
+                      SwitchListTile.adaptive(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Run in tray'),
+                        subtitle: const Text(
+                          'Keep the server running when the window is closed.',
+                        ),
+                        value: _runInTray,
+                        onChanged: (enabled) async {
+                          await _setRunInTray(enabled);
+                          if (context.mounted) setDialogState(() {});
+                        },
+                      ),
+                      SwitchListTile.adaptive(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Start on boot'),
+                        subtitle: const Text(
+                          'Open LocalDrop Server when you sign in.',
+                        ),
+                        value: _startOnStartup,
+                        onChanged: (enabled) async {
+                          await _setStartOnStartup(enabled);
+                          if (context.mounted) setDialogState(() {});
+                        },
+                      ),
+                      const Divider(height: 28),
+                      if (_firewallAllowed == true)
+                        const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.verified_user_outlined,
+                              size: 18,
+                              color: Color(0xFFB7E27A),
+                            ),
+                            SizedBox(width: 6),
+                            Text('Windows Firewall allowed'),
+                          ],
+                        )
+                      else
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: OutlinedButton(
+                            onPressed: _firewallAllowed == null
+                                ? null
+                                : () async {
+                                    await _runFirewallHelper();
+                                    await _checkFirewallAllowed();
+                                    if (context.mounted) setDialogState(() {});
+                                  },
+                            child: Text(
+                              _firewallAllowed == null
+                                  ? 'Checking firewall…'
+                                  : 'Allow through firewall',
+                            ),
+                          ),
+                        ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Done'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
   void _showMessage(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
@@ -399,6 +651,7 @@ class _ServerScreenState extends State<ServerScreen>
     _portController.dispose();
     _accessKeyController.dispose();
     _addressController.dispose();
+    _serverLabelController.dispose();
     unawaited(_server.dispose());
     super.dispose();
   }
@@ -468,11 +721,35 @@ class _ServerScreenState extends State<ServerScreen>
           ),
           const SizedBox(width: 12),
           Expanded(
-            child: Text(
-              'LocalDrop Server',
-              style: Theme.of(context).textTheme.titleLarge,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'LocalDrop Server',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                if (_serverLabel.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    _serverLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0xFFADB3B7),
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
+          IconButton(
+            onPressed: _showSettings,
+            tooltip: 'Settings',
+            icon: const Icon(Icons.settings_outlined),
+          ),
+          const SizedBox(width: 4),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
             decoration: BoxDecoration(
@@ -662,31 +939,6 @@ class _ServerScreenState extends State<ServerScreen>
                 child: const Text('Regenerate key'),
               ),
             ),
-            if (_supportsDesktopOptions) ...[
-              const Divider(height: 24),
-              SwitchListTile.adaptive(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Run in tray'),
-                subtitle: const Text(
-                  'Keep the server running when the window is closed.',
-                ),
-                value: _runInTray,
-                onChanged: (enabled) async {
-                  await _setRunInTray(enabled);
-                  if (mounted) setState(() {});
-                },
-              ),
-              SwitchListTile.adaptive(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Start on boot'),
-                subtitle: const Text('Open LocalDrop Server when you sign in.'),
-                value: _startOnStartup,
-                onChanged: (enabled) async {
-                  await _setStartOnStartup(enabled);
-                  if (mounted) setState(() {});
-                },
-              ),
-            ],
             if (_error != null) ...[
               const SizedBox(height: 8),
               Text(_error!, style: const TextStyle(color: Color(0xFFFF8B80))),
@@ -732,3 +984,56 @@ class _ServerMessage extends StatelessWidget {
     );
   }
 }
+
+const String _serverFirewallScript = r'''
+param([string]$ExecutablePath)
+
+$ErrorActionPreference = 'Stop'
+$logPath = Join-Path $env:TEMP 'localdrop-server-firewall.log'
+
+try {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'This helper must run as Administrator.'
+    }
+
+    if (-not $ExecutablePath -or -not (Test-Path -LiteralPath $ExecutablePath)) {
+        throw "The LocalDrop Server executable could not be found: $ExecutablePath"
+    }
+    $ExecutablePath = (Resolve-Path -LiteralPath $ExecutablePath).Path
+    Write-Host "Allowing LocalDrop Server through Windows Firewall: $ExecutablePath"
+
+    foreach ($rule in @(
+        @{ Name = 'LocalDrop Server (TCP)'; Protocol = 'TCP' },
+        @{ Name = 'LocalDrop Server (UDP)'; Protocol = 'UDP' }
+    )) {
+        Get-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        New-NetFirewallRule `
+            -DisplayName $rule.Name `
+            -Direction Inbound `
+            -Program $ExecutablePath `
+            -Protocol $rule.Protocol `
+            -Action Allow `
+            -Profile Private, Domain | Out-Null
+    }
+
+    Get-NetFirewallApplicationFilter |
+        Where-Object { $_.Program -eq $ExecutablePath } |
+        ForEach-Object { $_ | Get-NetFirewallRule } |
+        Select-Object DisplayName, Enabled, Profile, Direction, Action |
+        Format-Table -AutoSize
+
+    Write-Host 'Done. Restart LocalDrop Server, then try the transfer again.'
+    'OK' | Set-Content -LiteralPath $logPath
+    Start-Sleep -Seconds 3
+}
+catch {
+    ($_ | Out-String) | Set-Content -LiteralPath $logPath
+    Write-Host ''
+    Write-Host "Firewall helper failed: $($_.Exception.Message)" -ForegroundColor Red
+    Start-Sleep -Seconds 5
+    throw
+}
+''';

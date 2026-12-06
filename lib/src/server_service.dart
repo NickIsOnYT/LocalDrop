@@ -210,6 +210,17 @@ class LocalDropServerService {
       return;
     }
 
+    final protocol = body['protocol'] is int && (body['protocol'] as int) >= 1
+        ? body['protocol'] as int
+        : 1;
+    final features = <String>{};
+    final rawFeatures = body['features'];
+    if (rawFeatures is List) {
+      for (final feature in rawFeatures) {
+        if (feature is String && feature.isNotEmpty) features.add(feature);
+      }
+    }
+
     _clients[id] = _ConnectedClient(
       id: id,
       name: name.trim(),
@@ -217,6 +228,8 @@ class LocalDropServerService {
       port: port,
       token: token,
       lastSeen: DateTime.now(),
+      protocol: protocol,
+      features: features,
     );
     _publishClients();
 
@@ -229,10 +242,14 @@ class LocalDropServerService {
             'address': client.address,
             'port': client.port,
             'token': client.token,
+            'protocol': client.protocol,
+            'features': client.features.toList(),
           },
         )
         .toList();
     await _writeJson(request.response, {
+      'protocol': 2,
+      'features': const ['folders', 'compression'],
       'mode': _relayMode ? 'relay' : 'discovery',
       'clients': responseClients,
     });
@@ -304,6 +321,27 @@ class LocalDropServerService {
         request.response,
         HttpStatus.badRequest,
         'The transfer request is invalid or a device is offline.',
+      );
+      return;
+    }
+
+    if (relativePath is String &&
+        relativePath.isNotEmpty &&
+        !recipient.supportsFeature('folders')) {
+      await _writeError(
+        request.response,
+        HttpStatus.conflict,
+        'The recipient is using an older version of LocalDrop and cannot '
+        'receive folder transfers.',
+      );
+      return;
+    }
+    if (compressed && !recipient.supportsFeature('compression')) {
+      await _writeError(
+        request.response,
+        HttpStatus.conflict,
+        'The recipient is using an older version of LocalDrop and does not '
+        'support compressed transfers.',
       );
       return;
     }
@@ -620,6 +658,8 @@ class _ConnectedClient {
     required this.port,
     required this.token,
     required this.lastSeen,
+    this.protocol = 1,
+    this.features = const <String>{},
   });
 
   final String id;
@@ -628,6 +668,13 @@ class _ConnectedClient {
   final int port;
   final String token;
   final DateTime lastSeen;
+  final int protocol;
+  final Set<String> features;
+
+  bool supportsFeature(String feature) {
+    if (features.contains(feature)) return true;
+    return protocol >= 2 && (feature == 'folders' || feature == 'compression');
+  }
 }
 
 class _PendingRequest {

@@ -1,5 +1,14 @@
 import 'dart:io';
 
+/// The current LocalDrop wire protocol version.
+const int localDropProtocolVersion = 2;
+
+/// Discovery beacons keep protocol 1 so older clients still list this device.
+const int localDropDiscoveryProtocol = 1;
+
+/// Features supported by this LocalDrop version.
+const Set<String> localDropFeatures = <String>{'folders', 'compression'};
+
 class NearbyDevice {
   const NearbyDevice({
     required this.id,
@@ -15,6 +24,8 @@ class NearbyDevice {
     this.serverAccessKey,
     this.serverUsesTls = false,
     this.isRelay = false,
+    this.protocol = 1,
+    this.features = const <String>{},
   });
 
   final String id;
@@ -31,6 +42,18 @@ class NearbyDevice {
   final bool serverUsesTls;
   final bool isRelay;
 
+  /// The highest LocalDrop protocol version advertised by the peer.
+  final int protocol;
+
+  /// Optional features advertised by the peer, such as `folders`.
+  final Set<String> features;
+
+  bool supportsFeature(String feature) {
+    if (features.contains(feature)) return true;
+    // Protocol 2 introduced folder and compression support.
+    return protocol >= 2 && (feature == 'folders' || feature == 'compression');
+  }
+
   NearbyDevice seenAt(DateTime time) => NearbyDevice(
     id: id,
     name: name,
@@ -45,6 +68,8 @@ class NearbyDevice {
     serverAccessKey: serverAccessKey,
     serverUsesTls: serverUsesTls,
     isRelay: isRelay,
+    protocol: protocol,
+    features: features,
   );
 }
 
@@ -71,10 +96,14 @@ class ServerPreset {
     }
     final id = value['id'];
     final label = value['label'];
-    final address = value['address'];
+    var address = value['address'];
     final port = value['port'];
     final accessKey = value['accessKey'];
     final useTls = value['useTls'];
+    if (address is String && address.contains('://')) {
+      final parsed = Uri.tryParse(address);
+      if (parsed != null && parsed.host.isNotEmpty) address = parsed.host;
+    }
     if (id is! String ||
         id.isEmpty ||
         label is! String ||

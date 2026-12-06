@@ -6,6 +6,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -13,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
 import android.webkit.MimeTypeMap
@@ -78,6 +80,7 @@ class MainActivity : FlutterActivity() {
                         result
                     )
                     "getDeviceName" -> result.success(deviceName())
+                    "getClipboard" -> getClipboard(result)
                     "ensureNotificationPermission" -> ensureNotificationPermission(result)
                     "showNotification" -> showNotification(call, result)
                     "pickSaveDirectory" -> pickSaveDirectory(result)
@@ -146,6 +149,252 @@ class MainActivity : FlutterActivity() {
         if (configured.isNotEmpty()) return configured
         val model = Build.MODEL?.trim().orEmpty()
         return if (model.isEmpty()) "Android device" else model
+    }
+
+    private fun getClipboard(result: MethodChannel.Result) {
+        val manager = getSystemService(ClipboardManager::class.java)
+        val clip = try {
+            manager.primaryClip
+        } catch (_: Exception) {
+            null
+        }
+        if (clip == null || clip.itemCount == 0) {
+            result.success(mapOf("type" to "empty"))
+            return
+        }
+
+        val uris = mutableListOf<Uri>()
+        val texts = mutableListOf<String>()
+        for (index in 0 until clip.itemCount) {
+            val item = clip.getItemAt(index)
+            val uri = item.uri
+            if (uri != null) {
+                uris.add(uri)
+            } else {
+                val text = item.text?.toString()
+                if (!text.isNullOrEmpty()) texts.add(text)
+            }
+        }
+
+        if (uris.isNotEmpty()) {
+            fileExecutor.execute {
+                try {
+                    val session = File(
+                        cacheDir,
+                        "localdrop_clipboard/${System.currentTimeMillis()}"
+                    )
+                    if (!session.mkdirs() && !session.exists()) {
+                        throw IllegalStateException(
+                            "Could not create a temporary clipboard folder."
+                        )
+                    }
+                    val paths = mutableListOf<String>()
+                    for (uri in uris) {
+                        val path = copyClipboardUri(uri, session)
+                        if (path != null) paths.add(path)
+                    }
+                    runOnUiThread {
+                        if (paths.isEmpty()) {
+                            result.success(mapOf("type" to "empty"))
+                        } else {
+                            result.success(
+                                mapOf(
+                                    "type" to "files",
+                                    "files" to paths,
+                                    "temporary" to true
+                                )
+                            )
+                        }
+                    }
+                } catch (error: Exception) {
+                    runOnUiThread {
+                        result.error("clipboard_failed", error.message, null)
+                    }
+                }
+            }
+            return
+        }
+
+        if (texts.isNotEmpty()) {
+            result.success(mapOf("type" to "text", "text" to texts.joinToString("\n")))
+            return
+        }
+        result.success(mapOf("type" to "empty"))
+    }
+
+    private fun copyClipboardUri(uri: Uri, session: File): String? {
+        if (uri.scheme == "file") {
+            val path = uri.path ?: return null
+            return if (File(path).exists()) path else null
+        }
+        if (uri.scheme != "content") return null
+
+        val mime = try {
+            contentResolver.getType(uri)
+        } catch (_: Exception) {
+            null
+        }
+        val isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR ||
+            mime == "vnd.android.document/directory"
+        if (isDirectory) {
+            val directory = uniqueClipboardFile(
+                session,
+                sanitizeClipboardName(clipboardDisplayName(uri) ?: "clipboard-folder")
+            )
+            if (!directory.mkdirs() && !directory.exists()) return null
+            copyClipboardDocumentChildren(uri, directory)
+            return directory.absolutePath
+        }
+
+        val target = uniqueClipboardFile(
+            session,
+            clipboardFileName(uri, mime)
+        )
+        try {
+            contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            } ?: return null
+        } catch (_: Exception) {
+            return null
+        }
+        return target.absolutePath
+    }
+
+    private fun copyClipboardDocumentChildren(uri: Uri, target: File) {
+        val documentId = try {
+            DocumentsContract.getDocumentId(uri)
+        } catch (_: Exception) {
+            return
+        }
+        val childrenUri = try {
+            DocumentsContract.buildChildDocumentsUriUsingTree(uri, documentId)
+        } catch (_: Exception) {
+            try {
+                DocumentsContract.buildChildDocumentsUri(
+                    uri.authority ?: return,
+                    documentId
+                )
+            } catch (_: Exception) {
+                return
+            }
+        }
+
+        try {
+            contentResolver.query(
+                childrenUri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val childId = cursor.getString(0) ?: continue
+                    val childName = sanitizeClipboardName(
+                        cursor.getString(1) ?: "item"
+                    )
+                    val childMime = cursor.getString(2)
+                    val childUri = try {
+                        DocumentsContract.buildDocumentUriUsingTree(uri, childId)
+                    } catch (_: Exception) {
+                        val authority = uri.authority ?: continue
+                        try {
+                            DocumentsContract.buildDocumentUri(authority, childId)
+                        } catch (_: Exception) {
+                            continue
+                        }
+                    }
+                    if (childMime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        val childDirectory = uniqueClipboardFile(target, childName)
+                        if (childDirectory.mkdirs() || childDirectory.exists()) {
+                            copyClipboardDocumentChildren(childUri, childDirectory)
+                        }
+                    } else {
+                        val childFile = uniqueClipboardFile(target, childName)
+                        try {
+                            contentResolver.openInputStream(childUri)?.use { input ->
+                                childFile.outputStream().use { output ->
+                                    input.copyTo(output)
+                                }
+                            }
+                        } catch (_: Exception) {
+                            // Skip children that cannot be read.
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Folder contents may need a persisted permission.
+        }
+    }
+
+    private fun clipboardFileName(uri: Uri, mime: String?): String {
+        val original = sanitizeClipboardName(
+            clipboardDisplayName(uri) ?: "clipboard-item"
+        )
+        if (original.substringAfterLast('.', "").isNotEmpty()) return original
+        val extension = MimeTypeMap.getSingleton()
+            .getExtensionFromMimeType(mime)
+            ?.takeIf { it.isNotBlank() }
+            ?: mime
+                ?.substringAfter('/', "")
+                ?.takeIf { it.matches(Regex("[A-Za-z0-9]{1,8}")) }
+            ?: "bin"
+        return "$original.$extension"
+    }
+
+    private fun clipboardDisplayName(uri: Uri): String? {
+        if (uri.scheme == "content") {
+            try {
+                contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val index = cursor.getColumnIndex(
+                            OpenableColumns.DISPLAY_NAME
+                        )
+                        if (index >= 0) {
+                            val value = cursor.getString(index)
+                            if (!value.isNullOrBlank()) return value
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Fall back to the URI's last segment.
+            }
+        }
+        return uri.lastPathSegment
+            ?.substringAfterLast('/')
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private fun sanitizeClipboardName(value: String): String {
+        val sanitized = value
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .replace(Regex("\\p{Cntrl}"), "_")
+            .trim()
+            .trimEnd('.', ' ')
+        return sanitized.ifEmpty { "clipboard-item" }
+    }
+
+    private fun uniqueClipboardFile(parent: File, fileName: String): File {
+        val dot = fileName.lastIndexOf('.')
+        val stem = if (dot > 0) fileName.substring(0, dot) else fileName
+        val extension = if (dot > 0) fileName.substring(dot) else ""
+        var candidate = File(parent, fileName)
+        var suffix = 1
+        while (candidate.exists()) {
+            candidate = File(parent, "$stem ($suffix)$extension")
+            suffix += 1
+        }
+        return candidate
     }
 
     private fun hasNotificationPermission(): Boolean {

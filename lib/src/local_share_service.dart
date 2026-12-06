@@ -182,6 +182,9 @@ class LocalShareService {
   bool _serverEnabled = false;
   bool _serverPollInProgress = false;
   String _serverMode = 'discovery';
+  bool _serverConnected = false;
+  bool _serverSupportsFolders = false;
+  final Map<String, String> _resolvedServerHosts = {};
   bool _disposed = false;
   String? _lastError;
   String? _discoveryError;
@@ -191,6 +194,8 @@ class LocalShareService {
   String? get lastError => _lastError;
   String? get discoveryError => _discoveryError;
   String? get serverError => _serverError;
+  bool get serverConnected => _serverConnected;
+  bool get serverSupportsFolders => _serverSupportsFolders;
   bool get isRunning => _server != null && _discoverySocket != null;
   bool get hasServer => _server != null;
 
@@ -328,6 +333,9 @@ class LocalShareService {
     _serverEnabled = enabled && preset != null;
     _serverDevices.clear();
     _serverError = null;
+    _serverConnected = false;
+    _serverSupportsFolders = false;
+    _resolvedServerHosts.clear();
     _publishDevices();
     if (!_serverEnabled) return;
 
@@ -354,6 +362,23 @@ class LocalShareService {
         'The selected server device is no longer connected.',
       );
     }
+    if (relativePath != null && relativePath.isNotEmpty) {
+      final supportsFolders =
+          currentDevice.supportsFeature('folders') &&
+          !(currentDevice.isRelay &&
+              _serverConnected &&
+              !_serverSupportsFolders);
+      if (!supportsFolders) {
+        throw HttpException(
+          '${currentDevice.name} is using an older version of LocalDrop and '
+          'cannot receive folder transfers. Update LocalDrop on that device'
+          '${currentDevice.isRelay ? ' and LocalDrop Server' : ''} to the '
+          'latest version.',
+        );
+      }
+    }
+    final useCompression =
+        compress && currentDevice.supportsFeature('compression');
     if (!await file.exists()) {
       throw FileSystemException(
         'The selected file no longer exists.',
@@ -367,7 +392,7 @@ class LocalShareService {
     try {
       cancellation?.throwIfCancelled();
       final File transferFile;
-      if (compress) {
+      if (useCompression) {
         onProgress?.call(
           const TransferProgress(phase: TransferPhase.compressing),
         );
@@ -392,7 +417,7 @@ class LocalShareService {
         relativePath: relativePath,
         originalSize: size,
         transferSize: await transferFile.length(),
-        compressed: compress,
+        compressed: useCompression,
         cancellation: cancellation,
         onProgress: onProgress,
       );
@@ -559,6 +584,15 @@ class LocalShareService {
         device.serverPresetId != preset.id) {
       throw const HttpException('The selected server is no longer active.');
     }
+    if (relativePath != null &&
+        relativePath.isNotEmpty &&
+        _serverConnected &&
+        !_serverSupportsFolders) {
+      throw const HttpException(
+        'The selected server does not support folder transfers. '
+        'Update LocalDrop Server to the latest version.',
+      );
+    }
 
     cancellation?.throwIfCancelled();
     onProgress?.call(
@@ -673,7 +707,11 @@ class LocalShareService {
     int? contentLength,
     TransferCancellation? cancellation,
   }) async {
-    final uri = _serverUri(preset, path);
+    final uri = _serverUri(
+      preset,
+      path,
+      host: await _resolveServerHost(preset),
+    );
     final request = method == 'GET'
         ? await _httpClient.getUrl(uri)
         : await _httpClient.postUrl(uri);
@@ -703,15 +741,84 @@ class LocalShareService {
     }
   }
 
-  Uri _serverUri(ServerPreset preset, String value) {
+  Uri _serverUri(ServerPreset preset, String value, {String? host}) {
     final path = Uri.parse(value);
+    var uriHost = host ?? preset.address;
+    if (uriHost.contains('://')) {
+      final parsed = Uri.tryParse(uriHost);
+      if (parsed != null && parsed.host.isNotEmpty) uriHost = parsed.host;
+    }
     return Uri(
       scheme: preset.useTls ? 'https' : 'http',
-      host: preset.address,
+      host: uriHost,
       port: preset.port,
       path: path.path.startsWith('/') ? path.path.substring(1) : path.path,
       query: path.hasQuery ? path.query : null,
     );
+  }
+
+  /// Resolves a server preset that points at this machine to the IPv4
+  /// loopback address. This lets the desktop client connect to a LocalDrop
+  /// Server running on the same PC without relying on a working LAN route.
+  Future<String> _resolveServerHost(ServerPreset preset) async {
+    final configuredAddress = preset.address.trim();
+    final cached = _resolvedServerHosts[configuredAddress];
+    if (cached != null) return cached;
+
+    var address = configuredAddress;
+    if (address.contains('://')) {
+      final parsed = Uri.tryParse(address);
+      if (parsed != null && parsed.host.isNotEmpty) address = parsed.host;
+    }
+    var resolved = address;
+    try {
+      if (address.isEmpty) return address;
+      final parsed = InternetAddress.tryParse(address);
+      if (address.toLowerCase() == 'localhost' ||
+          (parsed != null && parsed.isLoopback)) {
+        resolved = InternetAddress.loopbackIPv4.address;
+      } else {
+        final localAddresses = await _localAddresses();
+        if (parsed != null) {
+          if (localAddresses.contains(parsed.address)) {
+            resolved = InternetAddress.loopbackIPv4.address;
+          }
+        } else if (address.toLowerCase() ==
+            Platform.localHostname.toLowerCase()) {
+          resolved = InternetAddress.loopbackIPv4.address;
+        } else {
+          final lookedUp = await InternetAddress.lookup(address)
+              .timeout(const Duration(seconds: 3));
+          if (lookedUp.any(
+            (item) => item.isLoopback || localAddresses.contains(item.address),
+          )) {
+            resolved = InternetAddress.loopbackIPv4.address;
+          }
+        }
+      }
+    } on Object {
+      // Keep the configured address when it cannot be resolved here.
+    }
+    _resolvedServerHosts[configuredAddress] = resolved;
+    return resolved;
+  }
+
+  Future<Set<String>> _localAddresses() async {
+    final addresses = <String>{
+      InternetAddress.loopbackIPv4.address,
+      InternetAddress.loopbackIPv6.address,
+    };
+    try {
+      final interfaces = await NetworkInterface.list();
+      for (final interface in interfaces) {
+        for (final address in interface.addresses) {
+          addresses.add(address.address);
+        }
+      }
+    } on Object {
+      // The loopback address is still usable when interfaces cannot be read.
+    }
+    return addresses;
   }
 
   Future<String> _responseBody(HttpClientResponse response) =>
@@ -761,6 +868,8 @@ class LocalShareService {
           'name': deviceName,
           'port': _transferPort,
           'token': _token,
+          'protocol': localDropProtocolVersion,
+          'features': localDropFeatures.toList(),
         },
       ).timeout(const Duration(seconds: 15));
       final body = await _responseBody(response);
@@ -780,6 +889,12 @@ class LocalShareService {
         );
       }
       _serverMode = decoded['mode'] as String;
+      final protocol = decoded['protocol'];
+      final features = decoded['features'];
+      _serverSupportsFolders =
+          (protocol is int && protocol >= 2) ||
+          (features is List && features.contains('folders'));
+      _serverConnected = true;
       _serverDevices.clear();
       for (final item in decoded['clients'] as List<Object?>) {
         if (item is! Map<String, dynamic>) continue;
@@ -802,6 +917,16 @@ class LocalShareService {
           continue;
         }
         final namespacedId = 'server:${preset.id}:$id';
+        final clientProtocol = item['protocol'];
+        final clientFeatures = <String>{};
+        final rawFeatures = item['features'];
+        if (rawFeatures is List) {
+          for (final feature in rawFeatures) {
+            if (feature is String && feature.isNotEmpty) {
+              clientFeatures.add(feature);
+            }
+          }
+        }
         _serverDevices[namespacedId] = NearbyDevice(
           id: namespacedId,
           name: name,
@@ -816,6 +941,10 @@ class LocalShareService {
           serverAccessKey: preset.accessKey,
           serverUsesTls: preset.useTls,
           isRelay: _serverMode == 'relay',
+          protocol: clientProtocol is int && clientProtocol >= 1
+              ? clientProtocol
+              : 1,
+          features: clientFeatures,
         );
       }
       _serverError = null;
@@ -827,6 +956,8 @@ class LocalShareService {
     } on Exception catch (error) {
       if (_serverPreset?.id == preset.id && _serverEnabled) {
         _serverDevices.clear();
+        _serverConnected = false;
+        _serverSupportsFolders = false;
         _serverError = error.toString();
         _publishDevices();
       }
@@ -1073,11 +1204,15 @@ class LocalShareService {
   void _handleDatagram(Datagram datagram) {
     try {
       final decoded = jsonDecode(utf8.decode(datagram.data));
-      if (decoded is! Map<String, dynamic> ||
-          decoded['protocol'] != 1 ||
-          decoded['id'] == _deviceId) {
+      if (decoded is! Map<String, dynamic> || decoded['id'] == _deviceId) {
         return;
       }
+      final discoveryProtocol = decoded['protocol'];
+      if (discoveryProtocol is! int || discoveryProtocol < 1) return;
+      final capabilities = decoded['capabilities'];
+      final protocol = capabilities is int && capabilities >= 1
+          ? capabilities
+          : discoveryProtocol;
 
       final id = decoded['id'];
       final name = decoded['name'];
@@ -1096,6 +1231,14 @@ class LocalShareService {
         return;
       }
 
+      final features = <String>{};
+      final rawFeatures = decoded['features'];
+      if (rawFeatures is List) {
+        for (final feature in rawFeatures) {
+          if (feature is String && feature.isNotEmpty) features.add(feature);
+        }
+      }
+
       _lastDatagramAt = DateTime.now();
       _knownDevices[id] = NearbyDevice(
         id: id,
@@ -1104,6 +1247,8 @@ class LocalShareService {
         port: port,
         token: token,
         lastSeen: DateTime.now(),
+        protocol: protocol,
+        features: features,
       );
       _publishDevices();
 
@@ -1120,7 +1265,9 @@ class LocalShareService {
   List<int> _presencePayload({bool reply = false}) {
     return utf8.encode(
       jsonEncode({
-        'protocol': 1,
+        'protocol': localDropDiscoveryProtocol,
+        'capabilities': localDropProtocolVersion,
+        'features': localDropFeatures.toList(),
         'id': _deviceId,
         'name': deviceName,
         'port': _transferPort,

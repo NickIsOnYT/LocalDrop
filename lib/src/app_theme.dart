@@ -45,5 +45,12 @@ ThemeData localDropTheme() {
         side: const BorderSide(color: Color(0xFF303438)),
       ),
     ),
+    snackBarTheme: const SnackBarThemeData(
+      backgroundColor: Color(0xFF1A1D20),
+      contentTextStyle: TextStyle(color: Color(0xFFFFFFFF)),
+      actionTextColor: accent,
+      behavior: SnackBarBehavior.floating,
+      elevation: 4,
+    ),
   );
 }

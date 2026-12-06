@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <cstring>
 #include <optional>
 #include <string>
 #include <variant>
@@ -66,6 +67,163 @@ LONG ConfigureStartup(bool enabled, bool start_in_tray,
   return status;
 }
 
+std::string WideToUtf8(const wchar_t* value, size_t length) {
+  if (value == nullptr || length == 0) return {};
+  const int size = WideCharToMultiByte(CP_UTF8, 0, value,
+                                       static_cast<int>(length), nullptr, 0,
+                                       nullptr, nullptr);
+  if (size <= 0) return {};
+  std::string result(size, '\0');
+  WideCharToMultiByte(CP_UTF8, 0, value, static_cast<int>(length),
+                      result.data(), size, nullptr, nullptr);
+  return result;
+}
+
+flutter::EncodableValue EmptyClipboardPayload() {
+  flutter::EncodableMap map;
+  map[flutter::EncodableValue("type")] = flutter::EncodableValue("empty");
+  return flutter::EncodableValue(map);
+}
+
+bool ReadClipboardFiles(flutter::EncodableValue* payload) {
+  HANDLE handle = GetClipboardData(CF_HDROP);
+  if (handle == nullptr) return false;
+  const HDROP drop = static_cast<HDROP>(handle);
+  const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+  if (count == 0) return false;
+
+  std::vector<flutter::EncodableValue> files;
+  files.reserve(count);
+  for (UINT index = 0; index < count; ++index) {
+    const UINT length = DragQueryFileW(drop, index, nullptr, 0);
+    if (length == 0) continue;
+    std::wstring path(length + 1, L'\0');
+    const UINT copied = DragQueryFileW(drop, index, path.data(), length + 1);
+    if (copied == 0) continue;
+    path.resize(copied);
+    files.emplace_back(WideToUtf8(path.data(), path.size()));
+  }
+  if (files.empty()) return false;
+
+  flutter::EncodableMap map;
+  map[flutter::EncodableValue("type")] = flutter::EncodableValue("files");
+  map[flutter::EncodableValue("files")] = flutter::EncodableValue(files);
+  map[flutter::EncodableValue("temporary")] = flutter::EncodableValue(false);
+  *payload = flutter::EncodableValue(map);
+  return true;
+}
+
+bool ReadClipboardPng(flutter::EncodableValue* payload) {
+  const UINT format = RegisterClipboardFormatW(L"PNG");
+  if (format == 0) return false;
+  HANDLE handle = GetClipboardData(format);
+  if (handle == nullptr) return false;
+  const SIZE_T size = GlobalSize(handle);
+  if (size == 0) return false;
+  const void* data = GlobalLock(handle);
+  if (data == nullptr) return false;
+
+  std::vector<uint8_t> bytes(size);
+  std::memcpy(bytes.data(), data, size);
+  GlobalUnlock(handle);
+
+  flutter::EncodableMap map;
+  map[flutter::EncodableValue("type")] = flutter::EncodableValue("image");
+  map[flutter::EncodableValue("bytes")] = flutter::EncodableValue(bytes);
+  map[flutter::EncodableValue("name")] =
+      flutter::EncodableValue("clipboard.png");
+  *payload = flutter::EncodableValue(map);
+  return true;
+}
+
+bool ReadClipboardBitmap(flutter::EncodableValue* payload) {
+  HANDLE handle = GetClipboardData(CF_DIB);
+  if (handle == nullptr) return false;
+  const SIZE_T size = GlobalSize(handle);
+  if (size < sizeof(BITMAPINFOHEADER)) return false;
+  const void* data = GlobalLock(handle);
+  if (data == nullptr) return false;
+
+  const auto* header = static_cast<const BITMAPINFOHEADER*>(data);
+  if (header->biSize < sizeof(BITMAPINFOHEADER)) {
+    GlobalUnlock(handle);
+    return false;
+  }
+
+  size_t palette_size = 0;
+  if (header->biBitCount <= 8) {
+    const size_t colors = header->biClrUsed != 0
+                              ? static_cast<size_t>(header->biClrUsed)
+                              : (size_t{1} << header->biBitCount);
+    palette_size = colors * sizeof(RGBQUAD);
+  } else if (header->biCompression == BI_BITFIELDS &&
+             header->biSize == sizeof(BITMAPINFOHEADER)) {
+    palette_size = 3 * sizeof(DWORD);
+  }
+  if (static_cast<size_t>(header->biSize) + palette_size > size) {
+    GlobalUnlock(handle);
+    return false;
+  }
+
+  std::vector<uint8_t> bytes(sizeof(BITMAPFILEHEADER) + size);
+  BITMAPFILEHEADER file_header = {};
+  file_header.bfType = 0x4D42;  // "BM"
+  file_header.bfSize = static_cast<DWORD>(bytes.size());
+  file_header.bfOffBits = static_cast<DWORD>(
+      sizeof(BITMAPFILEHEADER) + header->biSize + palette_size);
+  std::memcpy(bytes.data(), &file_header, sizeof(file_header));
+  std::memcpy(bytes.data() + sizeof(file_header), data, size);
+  GlobalUnlock(handle);
+
+  flutter::EncodableMap map;
+  map[flutter::EncodableValue("type")] = flutter::EncodableValue("image");
+  map[flutter::EncodableValue("bytes")] = flutter::EncodableValue(bytes);
+  map[flutter::EncodableValue("name")] =
+      flutter::EncodableValue("clipboard.bmp");
+  *payload = flutter::EncodableValue(map);
+  return true;
+}
+
+bool ReadClipboardText(flutter::EncodableValue* payload) {
+  HANDLE handle = GetClipboardData(CF_UNICODETEXT);
+  if (handle == nullptr) return false;
+  const auto* text = static_cast<const wchar_t*>(GlobalLock(handle));
+  if (text == nullptr) return false;
+  const std::wstring value(text);
+  GlobalUnlock(handle);
+  if (value.empty()) return false;
+
+  flutter::EncodableMap map;
+  map[flutter::EncodableValue("type")] = flutter::EncodableValue("text");
+  map[flutter::EncodableValue("text")] =
+      flutter::EncodableValue(WideToUtf8(value.data(), value.size()));
+  *payload = flutter::EncodableValue(map);
+  return true;
+}
+
+flutter::EncodableValue ReadClipboard() {
+  bool opened = false;
+  for (int attempt = 0; attempt < 10; ++attempt) {
+    if (OpenClipboard(nullptr)) {
+      opened = true;
+      break;
+    }
+    Sleep(10);
+  }
+  if (!opened) return EmptyClipboardPayload();
+
+  flutter::EncodableValue payload;
+  // Prefer real files, then PNG images, then text, then raw bitmap data. Some
+  // apps (for example spreadsheet cells) put both text and a DIB on the
+  // clipboard, and in that case the text is what the user meant to copy.
+  const bool found = ReadClipboardFiles(&payload) ||
+                     ReadClipboardPng(&payload) ||
+                     ReadClipboardText(&payload) ||
+                     ReadClipboardBitmap(&payload);
+  CloseClipboard();
+  return found ? payload : EmptyClipboardPayload();
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project,
@@ -98,6 +256,10 @@ bool FlutterWindow::OnCreate() {
       [](const flutter::MethodCall<flutter::EncodableValue>& call,
          std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
              result) {
+        if (call.method_name() == "getClipboard") {
+          result->Success(ReadClipboard());
+          return;
+        }
         if (call.method_name() != "configureStartup") {
           result->NotImplemented();
           return;
