@@ -32,6 +32,20 @@ class TransferProgress {
   }
 }
 
+enum ServerPresetState { online, offline, keyRejected }
+
+class ServerPresetStatus {
+  const ServerPresetStatus(
+    this.state, {
+    this.supportsFolders = false,
+    this.message,
+  });
+
+  final ServerPresetState state;
+  final bool supportsFolders;
+  final String? message;
+}
+
 class TransferCancelledException implements Exception {
   const TransferCancelledException();
 
@@ -105,6 +119,7 @@ class LocalShareService {
   static const int _defaultTransferPort = 45821;
   static const Duration _deviceTimeout = Duration(seconds: 12);
   static const Duration _approvalTimeout = Duration(minutes: 2);
+  static const Duration _probeTimeout = Duration(seconds: 4);
   static const MethodChannel _platformChannel = MethodChannel(
     'localdrop/platform',
   );
@@ -163,6 +178,8 @@ class LocalShareService {
   final String _token;
   final HttpClient _httpClient = HttpClient()
     ..connectionTimeout = const Duration(seconds: 10);
+  final HttpClient _probeClient = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 4);
   final Map<String, NearbyDevice> _knownDevices = {};
   final Map<String, NearbyDevice> _serverDevices = {};
   final Map<String, _PendingUpload> _pendingUploads = {};
@@ -344,6 +361,64 @@ class LocalShareService {
       const Duration(seconds: 3),
       (_) => unawaited(_pollServer()),
     );
+  }
+
+  /// Checks whether a server preset is reachable and its access key is valid,
+  /// without registering this device as a client.
+  Future<ServerPresetStatus> checkServerPreset(ServerPreset preset) async {
+    if (_disposed) {
+      return const ServerPresetStatus(ServerPresetState.offline);
+    }
+    try {
+      final uri = _serverUri(
+        preset,
+        '/api/server/status',
+        host: await _resolveServerHost(preset),
+      );
+      final request = await _probeClient.getUrl(uri).timeout(_probeTimeout);
+      request.headers.set('X-LocalDrop-Key', preset.accessKey);
+      final response = await request.close().timeout(_probeTimeout);
+      final body = await _responseBody(response).timeout(_probeTimeout);
+
+      if (response.statusCode == HttpStatus.forbidden ||
+          response.statusCode == HttpStatus.unauthorized) {
+        return const ServerPresetStatus(ServerPresetState.keyRejected);
+      }
+      if (response.statusCode == HttpStatus.notFound) {
+        // Servers older than this release do not expose the status endpoint,
+        // but reaching the authenticated handler still proves a valid key.
+        return const ServerPresetStatus(ServerPresetState.online);
+      }
+      if (response.statusCode != HttpStatus.ok) {
+        return ServerPresetStatus(
+          ServerPresetState.offline,
+          message: 'The server returned HTTP ${response.statusCode}.',
+        );
+      }
+
+      var supportsFolders = false;
+      try {
+        final decoded = jsonDecode(body);
+        if (decoded is Map<String, dynamic>) {
+          final protocol = decoded['protocol'];
+          final features = decoded['features'];
+          supportsFolders =
+              (protocol is int && protocol >= 2) ||
+              (features is List && features.contains('folders'));
+        }
+      } on FormatException {
+        // A reachable server with an unexpected body is still online.
+      }
+      return ServerPresetStatus(
+        ServerPresetState.online,
+        supportsFolders: supportsFolders,
+      );
+    } on Object catch (error) {
+      return ServerPresetStatus(
+        ServerPresetState.offline,
+        message: error.toString(),
+      );
+    }
   }
 
   Future<void> sendFile(

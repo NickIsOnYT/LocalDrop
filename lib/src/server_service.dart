@@ -152,6 +152,9 @@ class LocalDropServerService {
     }
 
     switch ('${request.method} ${request.uri.path}') {
+      case 'GET /api/server/status':
+        await _handleStatus(request);
+        return;
       case 'POST /api/server/heartbeat':
         await _handleHeartbeat(request);
         return;
@@ -179,6 +182,17 @@ class LocalDropServerService {
       default:
         await _writeError(request.response, HttpStatus.notFound, 'Not found.');
     }
+  }
+
+  /// Reports whether this server is reachable and which features it supports.
+  /// The access key is validated by [_handleRequest], so a successful response
+  /// also confirms that a preset's key is correct.
+  Future<void> _handleStatus(HttpRequest request) async {
+    await _writeJson(request.response, {
+      'protocol': 2,
+      'features': const ['folders', 'compression'],
+      'mode': _relayMode ? 'relay' : 'discovery',
+    });
   }
 
   Future<void> _handleHeartbeat(HttpRequest request) async {
