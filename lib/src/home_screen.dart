@@ -1742,39 +1742,63 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
 
   @override
   Widget build(BuildContext context) {
+    final isAndroid = !kIsWeb && Platform.isAndroid;
     final content = Scaffold(
       body: SafeArea(
         child: Column(
           children: [
-            _buildHeader(),
+            if (!isAndroid) _buildHeader(),
             Expanded(
               child: LayoutBuilder(
                 builder: (context, constraints) {
-                  final isWide = constraints.maxWidth >= 900;
+                  final isLandscape =
+                      MediaQuery.orientationOf(context) ==
+                      Orientation.landscape;
+                  final isWide = isAndroid
+                      ? isLandscape
+                      : constraints.maxWidth >= 900;
                   final filesPanel = _buildFilesPanel();
                   final devicesPanel = _buildDevicesPanel();
-                  return Center(
+                  final panels = isWide
+                      ? Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(flex: 6, child: filesPanel),
+                            const SizedBox(width: 20),
+                            Expanded(flex: 4, child: devicesPanel),
+                          ],
+                        )
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            filesPanel,
+                            const SizedBox(height: 20),
+                            devicesPanel,
+                          ],
+                        );
+                  return Align(
+                    alignment: Alignment.topCenter,
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 1180),
                       child: SingleChildScrollView(
-                        padding: const EdgeInsets.fromLTRB(24, 20, 24, 28),
-                        child: isWide
-                            ? Row(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Expanded(flex: 6, child: filesPanel),
-                                  const SizedBox(width: 20),
-                                  Expanded(flex: 4, child: devicesPanel),
-                                ],
-                              )
-                            : Column(
+                        padding: isAndroid
+                            ? const EdgeInsets.only(bottom: 28)
+                            : const EdgeInsets.fromLTRB(24, 20, 24, 28),
+                        child: isAndroid
+                            ? Column(
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
-                                  filesPanel,
-                                  const SizedBox(height: 20),
-                                  devicesPanel,
+                                  _buildHeader(),
+                                  const SizedBox(height: 4),
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 24,
+                                    ),
+                                    child: panels,
+                                  ),
                                 ],
-                              ),
+                              )
+                            : panels,
                       ),
                     ),
                   );
@@ -1982,9 +2006,10 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   }
 
   Widget _buildDropArea() {
+    final isWindows = !kIsWeb && Platform.isWindows;
     final area = AnimatedContainer(
       duration: const Duration(milliseconds: 120),
-      height: 214,
+      constraints: const BoxConstraints(minHeight: 214),
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
         color: _isHovering ? const Color(0xFF222C1B) : const Color(0xFF1A1D20),
@@ -2008,14 +2033,17 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
           Text(
             _isHovering
                 ? 'Drop to add files or folders'
-                : 'Drop files or folders anywhere',
+                : isWindows
+                ? 'Drop files or folders anywhere'
+                : 'Add files or folders',
+            textAlign: TextAlign.center,
             style: Theme.of(context).textTheme.titleMedium,
           ),
           const SizedBox(height: 5),
           Text(
-            !kIsWeb && Platform.isWindows
-                ? 'Drop files or folders, press Ctrl+V, or choose below'
-                : 'Drop files or folders, or choose below',
+            isWindows
+                ? 'Press Ctrl+V, or choose below'
+                : 'Or paste from the clipboard',
             textAlign: TextAlign.center,
             style: const TextStyle(color: Color(0xFFADB3B7), fontSize: 13),
           ),
@@ -2162,7 +2190,7 @@ class _StatusPill extends StatelessWidget {
           Icon(Icons.circle, size: 7, color: color),
           const SizedBox(width: 7),
           Text(
-            isError ? 'OFFLINE' : 'LOCAL NETWORK',
+            isError ? 'OFFLINE' : 'LOCAL',
             style: TextStyle(
               color: color,
               fontSize: 10,
