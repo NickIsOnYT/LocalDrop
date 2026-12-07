@@ -1964,6 +1964,7 @@ class LocalShareService {
     _serverTimer = null;
     await _closeNetworkResources();
     _httpClient.close(force: true);
+    _probeClient.close(force: true);
     await _devicesController.close();
   }
 

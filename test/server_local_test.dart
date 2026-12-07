@@ -79,4 +79,58 @@ void main() {
       expect(service.serverSupportsFolders, isTrue);
     }
   });
+
+  test(
+    'server preset checks report online, bad keys and offline servers',
+    () async {
+      final server = LocalDropServerService();
+      final reserved = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = reserved.port;
+      await reserved.close();
+      final accessKey = List.filled(32, 'a').join();
+
+      final service = LocalShareService(
+        deviceName: 'Preset checker',
+        onIncomingTransfer: (_) async => false,
+        onIncomingProgress: (_) {},
+        onIncomingTransferEnded: (_) {},
+        onTransferReceived: (_) {},
+        saveDirectory: () => null,
+      );
+      addTearDown(() async {
+        await service.dispose();
+        await server.dispose();
+      });
+
+      await server.start(
+        port: port,
+        relayMode: true,
+        allowInternet: false,
+        accessKey: accessKey,
+      );
+
+      ServerPreset preset(String key) => ServerPreset(
+        id: 'loopback',
+        label: 'Loopback',
+        address: 'localhost',
+        port: port,
+        accessKey: key,
+        useTls: false,
+      );
+
+      final online = await service.checkServerPreset(preset(accessKey));
+      expect(online.state, ServerPresetState.online);
+      expect(online.supportsFolders, isTrue);
+
+      final rejected = await service.checkServerPreset(
+        preset(List.filled(32, 'b').join()),
+      );
+      expect(rejected.state, ServerPresetState.keyRejected);
+      expect(rejected.supportsFolders, isFalse);
+
+      await server.dispose();
+      final offline = await service.checkServerPreset(preset(accessKey));
+      expect(offline.state, ServerPresetState.offline);
+    },
+  );
 }

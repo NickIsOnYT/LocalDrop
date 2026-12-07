@@ -9,6 +9,63 @@ const int localDropDiscoveryProtocol = 1;
 /// Features supported by this LocalDrop version.
 const Set<String> localDropFeatures = <String>{'folders', 'compression'};
 
+/// A server address parsed from user input.
+///
+/// Accepts a bare IP address or hostname, `host:port`, bracketed IPv6, or a
+/// full `http`/`https` URL. A full URL can also supply the port and TLS flag.
+class ServerAddressInput {
+  const ServerAddressInput({
+    required this.host,
+    this.port,
+    this.useTls = false,
+  });
+
+  final String host;
+  final int? port;
+  final bool useTls;
+}
+
+ServerAddressInput? parseServerAddressInput(String input) {
+  final value = input.trim();
+  if (value.isEmpty || value.contains(RegExp(r'\s'))) return null;
+
+  if (value.contains('://')) {
+    final uri = Uri.tryParse(value);
+    if (uri == null ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        (uri.path.isNotEmpty && uri.path != '/')) {
+      return null;
+    }
+    return ServerAddressInput(
+      host: uri.host,
+      port: uri.hasPort ? uri.port : null,
+      useTls: uri.scheme.toLowerCase() == 'https',
+    );
+  }
+
+  final address = InternetAddress.tryParse(value);
+  if (address != null) {
+    return ServerAddressInput(host: address.address);
+  }
+
+  final uri = Uri.tryParse('http://$value');
+  if (uri == null ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty ||
+      uri.hasQuery ||
+      uri.hasFragment ||
+      (uri.path.isNotEmpty && uri.path != '/')) {
+    return null;
+  }
+  return ServerAddressInput(
+    host: uri.host,
+    port: uri.hasPort ? uri.port : null,
+  );
+}
+
 class NearbyDevice {
   const NearbyDevice({
     required this.id,

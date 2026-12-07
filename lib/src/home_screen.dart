@@ -83,6 +83,9 @@ class _HomeScreenState extends State<HomeScreen>
   List<ServerPreset> _serverPresets = [];
   String? _activeServerPresetId;
   String? _editingServerPresetId;
+  ServerPresetStatus? _activeServerPresetStatus;
+  Timer? _activeServerPresetTimer;
+  int _activeServerPresetCheckId = 0;
   StreamSubscription<void>? _activationSubscription;
 
   static String get _defaultDeviceName {
@@ -144,6 +147,7 @@ class _HomeScreenState extends State<HomeScreen>
     _service.setDeviceName(_deviceName);
     await _startService();
     _service.configureServer(enabled: _useServer, preset: _activeServerPreset);
+    _startActiveServerPresetMonitor();
     unawaited(TransferNotifications.ensurePermission());
   }
 
@@ -514,6 +518,30 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     return null;
   }
 
+  void _startActiveServerPresetMonitor() {
+    _activeServerPresetTimer?.cancel();
+    _activeServerPresetTimer = Timer.periodic(
+      const Duration(seconds: 10),
+      (_) => unawaited(_checkActiveServerPreset()),
+    );
+    unawaited(_checkActiveServerPreset());
+  }
+
+  Future<void> _checkActiveServerPreset() async {
+    final preset = _activeServerPreset;
+    if (preset == null) {
+      if (mounted && _activeServerPresetStatus != null) {
+        setState(() => _activeServerPresetStatus = null);
+      }
+      return;
+    }
+    final checkId = ++_activeServerPresetCheckId;
+    final status = await _service.checkServerPreset(preset);
+    if (!mounted || checkId != _activeServerPresetCheckId) return;
+    if (_activeServerPreset?.id != preset.id) return;
+    setState(() => _activeServerPresetStatus = status);
+  }
+
   void _loadServerPresetFields(ServerPreset? preset) {
     _editingServerPresetId = preset?.id;
     _serverLabelController.text = preset?.label ?? '';
@@ -541,6 +569,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   Future<void> _selectServerPreset(ServerPreset preset) async {
     setState(() {
       _activeServerPresetId = preset.id;
+      _activeServerPresetStatus = null;
       if (_selectedDevice?.serverPresetId != null &&
           _selectedDevice?.serverPresetId != preset.id) {
         _selectedDevice = null;
@@ -548,6 +577,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       _loadServerPresetFields(preset);
     });
     _service.configureServer(enabled: _useServer, preset: _activeServerPreset);
+    unawaited(_checkActiveServerPreset());
     await _saveSettings();
   }
 
@@ -556,52 +586,44 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   }
 
   Future<void> _saveServerPreset() async {
-    final label = _serverLabelController.text.trim();
-    var address = _serverAddressController.text.trim();
-    final port = int.tryParse(_serverPortController.text.trim());
-    final accessKey = _serverKeyController.text.trim();
-    var useTls = _serverUseTls;
-    if (address.contains('://')) {
-      final parsed = Uri.tryParse(address);
-      if (parsed != null && parsed.host.isNotEmpty) {
-        address = parsed.host;
-        useTls = useTls || parsed.scheme == 'https';
-      } else {
-        address = '';
-      }
-    }
-    final uri = address.isEmpty
-        ? null
-        : Uri.tryParse(
-            'http://${address.contains(':') ? '[$address]' : address}:$port',
-          );
-    if (label.isEmpty ||
-        uri == null ||
-        uri.host.isEmpty ||
-        uri.userInfo.isNotEmpty ||
-        uri.path != '/' ||
-        uri.hasQuery ||
-        uri.hasFragment ||
-        port == null ||
-        port < 1 ||
-        port > 65535 ||
-        accessKey.length < 32) {
-      _showMessage(
-        'Enter a label, valid server address and port, and shared access key.',
-      );
+    final addressInput = parseServerAddressInput(_serverAddressController.text);
+    if (addressInput == null) {
+      _showMessage('Enter a valid server IP address or hostname.');
       return;
     }
+    final typedPort = int.tryParse(_serverPortController.text.trim());
+    final port = addressInput.port ?? typedPort;
+    if (port == null || port < 1 || port > 65535) {
+      _showMessage('Enter a port between 1 and 65535.');
+      return;
+    }
+    final accessKey = _serverKeyController.text.trim();
+    if (accessKey.isEmpty) {
+      _showMessage('Enter the shared access key.');
+      return;
+    }
+    if (accessKey.length < 32) {
+      _showMessage('The shared access key must be at least 32 characters.');
+      return;
+    }
+    var label = _serverLabelController.text.trim();
+    if (label.isEmpty) label = addressInput.host;
+    final useTls = _serverUseTls || addressInput.useTls;
 
     final id = _editingServerPresetId ?? _newServerPresetId();
     final preset = ServerPreset(
       id: id,
       label: label,
-      address: uri.host,
+      address: addressInput.host,
       port: port,
       accessKey: accessKey,
       useTls: useTls,
     );
     setState(() {
+      _serverLabelController.text = label;
+      _serverAddressController.text = addressInput.host;
+      _serverPortController.text = '$port';
+      _serverUseTls = useTls;
       _serverPresets = [
         for (final item in _serverPresets)
           if (item.id != id) item,
@@ -609,8 +631,10 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       ];
       _editingServerPresetId = id;
       _activeServerPresetId ??= id;
+      if (_activeServerPresetId == id) _activeServerPresetStatus = null;
     });
     _service.configureServer(enabled: _useServer, preset: _activeServerPreset);
+    unawaited(_checkActiveServerPreset());
     await _saveSettings();
   }
 
@@ -619,6 +643,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       _serverPresets.removeWhere((item) => item.id == preset.id);
       if (_activeServerPresetId == preset.id) {
         _activeServerPresetId = null;
+        _activeServerPresetStatus = null;
         _useServer = false;
         if (_selectedDevice?.serverPresetId != null) {
           _selectedDevice = null;
@@ -629,6 +654,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       }
     });
     _service.configureServer(enabled: _useServer, preset: _activeServerPreset);
+    unawaited(_checkActiveServerPreset());
     await _saveSettings();
   }
 
@@ -695,7 +721,10 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
         ),
         TextField(
           controller: _serverAddressController,
-          decoration: const InputDecoration(labelText: 'Server IP / host'),
+          decoration: const InputDecoration(
+            labelText: 'Server IP / host',
+            hintText: '192.168.1.10 or http://192.168.1.10:45823',
+          ),
         ),
         TextField(
           controller: _serverPortController,
@@ -725,51 +754,19 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
         ),
         if (_serverPresets.isNotEmpty) ...[
           const SizedBox(height: 8),
-          RadioGroup<String>(
-            groupValue: _activeServerPresetId,
-            onChanged: (id) {
-              ServerPreset? preset;
-              for (final item in _serverPresets) {
-                if (item.id == id) preset = item;
-              }
-              if (preset == null) return;
-              unawaited(
-                _selectServerPreset(preset).then((_) => setDialogState(() {})),
-              );
+          _ServerPresetList(
+            presets: _serverPresets,
+            activePresetId: _activeServerPresetId,
+            activeStatus: _activeServerPresetStatus,
+            checkPreset: _service.checkServerPreset,
+            onSelect: (preset) async {
+              await _selectServerPreset(preset);
+              setDialogState(() {});
             },
-            child: Column(
-              children: [
-                for (final preset in _serverPresets)
-                  Row(
-                    children: [
-                      Expanded(
-                        child: RadioListTile<String>(
-                          contentPadding: EdgeInsets.zero,
-                          title: Text(
-                            preset.label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          subtitle: Text(
-                            '${preset.address}:${preset.port}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          value: preset.id,
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: 'Delete preset',
-                        onPressed: () async {
-                          await _deleteServerPreset(preset);
-                          setDialogState(() {});
-                        },
-                        icon: const Icon(Icons.delete_outline),
-                      ),
-                    ],
-                  ),
-              ],
-            ),
+            onDelete: (preset) async {
+              await _deleteServerPreset(preset);
+              setDialogState(() {});
+            },
           ),
         ],
       ],
@@ -1730,6 +1727,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       window.windowManager.removeListener(this);
     }
     _activationSubscription?.cancel();
+    _activeServerPresetTimer?.cancel();
     _serverLabelController.dispose();
     _serverAddressController.dispose();
     _serverPortController.dispose();
@@ -1883,14 +1881,30 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
 
   Widget _buildHeader() {
     final hasError = _serviceError != null;
+    final isAndroid = !kIsWeb && Platform.isAndroid;
+    final isAndroidLandscape =
+        isAndroid && MediaQuery.orientationOf(context) == Orientation.landscape;
+    final activePreset = _activeServerPreset;
+    final statusLabel = activePreset != null && _useServer
+        ? 'Server - ${activePreset.label}'
+        : (hasError ? 'OFFLINE' : 'LOCAL');
+    final statusColor = activePreset != null && _useServer
+        ? _serverPresetStateColor(_activeServerPresetStatus?.state)
+        : (hasError ? _statusOfflineColor : _statusOnlineColor);
+    final statusPill = _StatusPill(label: statusLabel, color: statusColor);
+    final settingsButton = IconButton(
+      onPressed: _showSettings,
+      tooltip: 'Settings',
+      icon: const Icon(Icons.settings_outlined),
+    );
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 18, 24, 16),
       child: Row(
+        crossAxisAlignment: isAndroid && !isAndroidLandscape
+            ? CrossAxisAlignment.start
+            : CrossAxisAlignment.center,
         children: [
-          if (!kIsWeb && Platform.isAndroid) ...[
-            _StatusPill(isError: hasError),
-            const SizedBox(width: 12),
-          ] else ...[
+          if (!isAndroid) ...[
             Image.asset(
               'assets/localdrop-logo.png',
               width: 40,
@@ -1922,15 +1936,31 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
               ],
             ),
           ),
-          if (!kIsWeb && !Platform.isAndroid) ...[
-            _StatusPill(isError: hasError),
+          if (isAndroid) ...[
+            if (isAndroidLandscape)
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  statusPill,
+                  const SizedBox(width: 8),
+                  settingsButton,
+                ],
+              )
+            else
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  settingsButton,
+                  const SizedBox(height: 2),
+                  statusPill,
+                ],
+              ),
+          ] else ...[
+            statusPill,
             const SizedBox(width: 8),
+            settingsButton,
           ],
-          IconButton(
-            onPressed: _showSettings,
-            tooltip: 'Settings',
-            icon: const Icon(Icons.settings_outlined),
-          ),
         ],
       ),
     );
@@ -2170,15 +2200,28 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   }
 }
 
-class _StatusPill extends StatelessWidget {
-  const _StatusPill({required this.isError});
+const _statusOnlineColor = Color(0xFFB7E27A);
+const _statusOfflineColor = Color(0xFFFF8B80);
+const _statusKeyRejectedColor = Color(0xFFFFC66D);
+const _statusUnknownColor = Color(0xFFADB3B7);
 
-  final bool isError;
+Color _serverPresetStateColor(ServerPresetState? state) => switch (state) {
+  null => _statusUnknownColor,
+  ServerPresetState.online => _statusOnlineColor,
+  ServerPresetState.offline => _statusOfflineColor,
+  ServerPresetState.keyRejected => _statusKeyRejectedColor,
+};
+
+class _StatusPill extends StatelessWidget {
+  const _StatusPill({required this.label, required this.color});
+
+  final String label;
+  final Color color;
 
   @override
   Widget build(BuildContext context) {
-    final color = isError ? const Color(0xFFFF8B80) : const Color(0xFFB7E27A);
     return Container(
+      constraints: const BoxConstraints(maxWidth: 240),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
       decoration: BoxDecoration(
         border: Border.all(color: color.withValues(alpha: 0.4)),
@@ -2189,13 +2232,17 @@ class _StatusPill extends StatelessWidget {
         children: [
           Icon(Icons.circle, size: 7, color: color),
           const SizedBox(width: 7),
-          Text(
-            isError ? 'OFFLINE' : 'LOCAL',
-            style: TextStyle(
-              color: color,
-              fontSize: 10,
-              fontWeight: FontWeight.w700,
-              letterSpacing: 0.5,
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: color,
+                fontSize: 10,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.5,
+              ),
             ),
           ),
         ],
@@ -2659,4 +2706,218 @@ class _SendItem {
   String get name => _baseName((file ?? folder)!.absolute.path);
 
   int get fileCount => folderFiles?.length ?? (file == null ? 0 : 1);
+}
+
+/// The server preset picker shown in Settings. Preset statuses are only
+/// polled while this widget is mounted, which means only while the Settings
+/// popup is open. The selected preset is also monitored by [HomeScreen].
+class _ServerPresetList extends StatefulWidget {
+  const _ServerPresetList({
+    required this.presets,
+    required this.activePresetId,
+    required this.activeStatus,
+    required this.checkPreset,
+    required this.onSelect,
+    required this.onDelete,
+  });
+
+  final List<ServerPreset> presets;
+  final String? activePresetId;
+  final ServerPresetStatus? activeStatus;
+  final Future<ServerPresetStatus> Function(ServerPreset preset) checkPreset;
+  final Future<void> Function(ServerPreset preset) onSelect;
+  final Future<void> Function(ServerPreset preset) onDelete;
+
+  @override
+  State<_ServerPresetList> createState() => _ServerPresetListState();
+}
+
+class _ServerPresetListState extends State<_ServerPresetList> {
+  static const _refreshInterval = Duration(seconds: 10);
+  final Map<String, ServerPresetStatus> _statuses = {};
+  Timer? _timer;
+  bool _checking = false;
+  bool _refreshQueued = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _seedActiveStatus();
+    unawaited(_refreshStatuses());
+    _timer = Timer.periodic(
+      _refreshInterval,
+      (_) => unawaited(_refreshStatuses()),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _ServerPresetList oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_samePresetSet(oldWidget.presets, widget.presets)) {
+      _forgetChangedStatuses(oldWidget.presets);
+      unawaited(_refreshStatuses());
+    }
+    _seedActiveStatus();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  static bool _samePresetSet(
+    List<ServerPreset> previous,
+    List<ServerPreset> current,
+  ) {
+    if (previous.length != current.length) return false;
+    for (var index = 0; index < previous.length; index++) {
+      final left = previous[index];
+      final right = current[index];
+      if (left.id != right.id ||
+          left.address != right.address ||
+          left.port != right.port ||
+          left.accessKey != right.accessKey ||
+          left.useTls != right.useTls) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void _forgetChangedStatuses(List<ServerPreset> previous) {
+    final ids = widget.presets.map((preset) => preset.id).toSet();
+    _statuses.removeWhere((id, _) => !ids.contains(id));
+    final previousById = {for (final preset in previous) preset.id: preset};
+    for (final preset in widget.presets) {
+      final old = previousById[preset.id];
+      if (old == null ||
+          old.address != preset.address ||
+          old.port != preset.port ||
+          old.accessKey != preset.accessKey ||
+          old.useTls != preset.useTls) {
+        _statuses.remove(preset.id);
+      }
+    }
+  }
+
+  void _seedActiveStatus() {
+    final id = widget.activePresetId;
+    final status = widget.activeStatus;
+    if (id != null && status != null) {
+      _statuses[id] = status;
+    }
+  }
+
+  Future<void> _refreshStatuses() async {
+    if (_checking) {
+      _refreshQueued = true;
+      return;
+    }
+    if (widget.presets.isEmpty) return;
+    _checking = true;
+    final presets = List<ServerPreset>.of(widget.presets);
+    try {
+      final results = await Future.wait([
+        for (final preset in presets)
+          widget
+              .checkPreset(preset)
+              .then((status) => MapEntry(preset.id, status)),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        final ids = widget.presets.map((preset) => preset.id).toSet();
+        _statuses.removeWhere((id, _) => !ids.contains(id));
+        for (final result in results) {
+          _statuses[result.key] = result.value;
+        }
+      });
+    } finally {
+      _checking = false;
+      if (_refreshQueued) {
+        _refreshQueued = false;
+        if (mounted) unawaited(_refreshStatuses());
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RadioGroup<String>(
+      groupValue: widget.activePresetId,
+      onChanged: (id) {
+        if (id == null) return;
+        for (final preset in widget.presets) {
+          if (preset.id == id) {
+            unawaited(widget.onSelect(preset));
+            return;
+          }
+        }
+      },
+      child: Column(
+        children: [
+          for (final preset in widget.presets)
+            Row(
+              children: [
+                Expanded(
+                  child: RadioListTile<String>(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      preset.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: _buildStatusLine(preset),
+                    value: preset.id,
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Delete preset',
+                  onPressed: () => unawaited(widget.onDelete(preset)),
+                  icon: const Icon(Icons.delete_outline),
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStatusLine(ServerPreset preset) {
+    final status = _statuses[preset.id];
+    final state = status?.state;
+    final color = _serverPresetStateColor(state);
+    final label = switch (state) {
+      null => 'Checking…',
+      ServerPresetState.online => 'Online',
+      ServerPresetState.offline => 'Offline',
+      ServerPresetState.keyRejected => 'Access key rejected',
+    };
+    return Wrap(
+      spacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 8,
+              height: 8,
+              decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 6),
+            Tooltip(
+              message: status?.message ?? label,
+              child: Text(label, style: TextStyle(color: color, fontSize: 12)),
+            ),
+          ],
+        ),
+        Text(
+          '${preset.address}:${preset.port}',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+      ],
+    );
+  }
 }
