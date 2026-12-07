@@ -86,6 +86,8 @@ class _HomeScreenState extends State<HomeScreen>
   ServerPresetStatus? _activeServerPresetStatus;
   Timer? _activeServerPresetTimer;
   int _activeServerPresetCheckId = 0;
+  final GlobalKey<_ServerPresetListState> _serverPresetListKey =
+      GlobalKey<_ServerPresetListState>();
   StreamSubscription<void>? _activationSubscription;
 
   static String get _defaultDeviceName {
@@ -542,6 +544,11 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     setState(() => _activeServerPresetStatus = status);
   }
 
+  void _refreshServerStatuses() {
+    _serverPresetListKey.currentState?.refreshStatuses();
+    unawaited(_checkActiveServerPreset());
+  }
+
   void _loadServerPresetFields(ServerPreset? preset) {
     _editingServerPresetId = preset?.id;
     _serverLabelController.text = preset?.label ?? '';
@@ -679,6 +686,12 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
                 style: Theme.of(context).textTheme.titleMedium,
               ),
             ),
+            if (_serverPresets.isNotEmpty)
+              IconButton(
+                tooltip: 'Refresh server statuses',
+                onPressed: _refreshServerStatuses,
+                icon: const Icon(Icons.refresh),
+              ),
             TextButton(
               onPressed: () {
                 _newServerPreset();
@@ -691,7 +704,9 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
         SwitchListTile.adaptive(
           contentPadding: EdgeInsets.zero,
           title: const Text('Use server'),
-          subtitle: const Text('Local network sharing stays available.'),
+          subtitle: const Text(
+            'Local discovery is used automatically if the server is unavailable.',
+          ),
           value: _useServer,
           onChanged: (enabled) async {
             await _setServerEnabled(enabled);
@@ -755,6 +770,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
         if (_serverPresets.isNotEmpty) ...[
           const SizedBox(height: 8),
           _ServerPresetList(
+            key: _serverPresetListKey,
             presets: _serverPresets,
             activePresetId: _activeServerPresetId,
             activeStatus: _activeServerPresetStatus,
@@ -2715,6 +2731,7 @@ class _SendItem {
 /// popup is open. The selected preset is also monitored by [HomeScreen].
 class _ServerPresetList extends StatefulWidget {
   const _ServerPresetList({
+    super.key,
     required this.presets,
     required this.activePresetId,
     required this.activeStatus,
@@ -2809,6 +2826,10 @@ class _ServerPresetListState extends State<_ServerPresetList> {
     if (id != null && status != null) {
       _statuses[id] = status;
     }
+  }
+
+  void refreshStatuses() {
+    unawaited(_refreshStatuses());
   }
 
   Future<void> _refreshStatuses() async {
