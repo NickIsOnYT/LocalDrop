@@ -2123,7 +2123,9 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
         if (_service.serverError != null)
           _MessageCard(
             icon: Icons.cloud_off_outlined,
-            message: 'Could not connect to server: ${_service.serverError}',
+            message:
+                'Could not connect to server: ${_service.serverError}\n'
+                'Local network discovery is active until the server is reachable.',
           ),
         StreamBuilder<List<NearbyDevice>>(
           stream: _service.devices,

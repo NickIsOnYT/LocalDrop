@@ -81,6 +81,76 @@ void main() {
   });
 
   test(
+    'local discovery pauses while a server is connected and resumes offline',
+    () async {
+      final server = LocalDropServerService();
+      final reserved = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final port = reserved.port;
+      await reserved.close();
+      final accessKey = List.filled(32, 'a').join();
+
+      final service = LocalShareService(
+        deviceName: 'Discovery fallback client',
+        onIncomingTransfer: (_) async => false,
+        onIncomingProgress: (_) {},
+        onIncomingTransferEnded: (_) {},
+        onTransferReceived: (_) {},
+        saveDirectory: () => null,
+      );
+      addTearDown(() async {
+        await service.dispose();
+        await server.dispose();
+      });
+
+      await server.start(
+        port: port,
+        relayMode: true,
+        allowInternet: false,
+        accessKey: accessKey,
+      );
+
+      Future<void> waitUntil(
+        bool Function() condition,
+        String description,
+      ) async {
+        for (var attempt = 0; attempt < 120; attempt++) {
+          if (condition()) return;
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        fail('Timed out waiting for $description.');
+      }
+
+      expect(service.localDiscoveryActive, isTrue);
+
+      service.configureServer(
+        enabled: true,
+        preset: ServerPreset(
+          id: 'loopback',
+          label: 'Loopback',
+          address: 'localhost',
+          port: port,
+          accessKey: accessKey,
+          useTls: false,
+        ),
+      );
+
+      // Discovery is paused as soon as a server is selected, before the first
+      // heartbeat completes.
+      expect(service.localDiscoveryActive, isFalse);
+      await waitUntil(() => service.serverConnected, 'server connection');
+      expect(service.localDiscoveryActive, isFalse);
+
+      await server.dispose();
+      await waitUntil(
+        () => service.localDiscoveryActive,
+        'local discovery fallback',
+      );
+      expect(service.serverConnected, isFalse);
+      expect(service.serverError, isNotNull);
+    },
+  );
+
+  test(
     'server preset checks report online, bad keys and offline servers',
     () async {
       final server = LocalDropServerService();

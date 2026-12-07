@@ -200,6 +200,7 @@ class LocalShareService {
   bool _serverPollInProgress = false;
   String _serverMode = 'discovery';
   bool _serverConnected = false;
+  bool _localDiscoveryActive = true;
   bool _serverSupportsFolders = false;
   final Map<String, String> _resolvedServerHosts = {};
   bool _disposed = false;
@@ -213,6 +214,7 @@ class LocalShareService {
   String? get serverError => _serverError;
   bool get serverConnected => _serverConnected;
   bool get serverSupportsFolders => _serverSupportsFolders;
+  bool get localDiscoveryActive => _localDiscoveryActive;
   bool get isRunning => _server != null && _discoverySocket != null;
   bool get hasServer => _server != null;
 
@@ -327,17 +329,19 @@ class LocalShareService {
   /// window is restored, or the adapter changed while the app was idle.
   Future<void> ensureDiscovery() async {
     if (_disposed || !_started) return;
-    final changed = await _refreshNetworkState();
-    if (!changed) {
-      final needsRebind =
-          _discoverySocket == null ||
-          _lastDatagramAt == null ||
-          DateTime.now().difference(_lastDatagramAt!) >
-              const Duration(seconds: 8);
-      if (needsRebind) {
-        await _recoverDiscoverySocket();
-      } else {
-        _broadcastPresence();
+    if (_localDiscoveryActive) {
+      final changed = await _refreshNetworkState();
+      if (!changed) {
+        final needsRebind =
+            _discoverySocket == null ||
+            _lastDatagramAt == null ||
+            DateTime.now().difference(_lastDatagramAt!) >
+                const Duration(seconds: 8);
+        if (needsRebind) {
+          await _recoverDiscoverySocket();
+        } else {
+          _broadcastPresence();
+        }
       }
     }
     if (_server == null) await _recoverServer();
@@ -353,6 +357,7 @@ class LocalShareService {
     _serverConnected = false;
     _serverSupportsFolders = false;
     _resolvedServerHosts.clear();
+    _setLocalDiscoveryActive(!_serverEnabled);
     _publishDevices();
     if (!_serverEnabled) return;
 
@@ -361,6 +366,26 @@ class LocalShareService {
       const Duration(seconds: 3),
       (_) => unawaited(_pollServer()),
     );
+  }
+
+  /// Enables or pauses local network discovery.
+  ///
+  /// While a server is selected, local discovery is paused so only devices
+  /// reported by the server are shown. If the server becomes unreachable,
+  /// discovery is re-enabled until the server is available again.
+  void _setLocalDiscoveryActive(bool active) {
+    if (_localDiscoveryActive == active) return;
+    _localDiscoveryActive = active;
+    _discoveryError = null;
+    if (active) {
+      _lastDatagramAt = DateTime.now();
+      if (_started) {
+        unawaited(_refreshNetworkState().then((_) => _broadcastPresence()));
+      }
+    } else {
+      _knownDevices.clear();
+      _publishDevices();
+    }
   }
 
   /// Checks whether a server preset is reachable and its access key is valid,
@@ -934,20 +959,26 @@ class LocalShareService {
     }
     _serverPollInProgress = true;
     try {
-      final response = await _serverRequest(
-        preset,
-        'POST',
-        '/api/server/heartbeat',
-        jsonBody: {
-          'id': _deviceId,
-          'name': deviceName,
-          'port': _transferPort,
-          'token': _token,
-          'protocol': localDropProtocolVersion,
-          'features': localDropFeatures.toList(),
-        },
-      ).timeout(const Duration(seconds: 15));
+      final response =
+          await _serverRequest(
+            preset,
+            'POST',
+            '/api/server/heartbeat',
+            jsonBody: {
+              'id': _deviceId,
+              'name': deviceName,
+              'port': _transferPort,
+              'token': _token,
+              'protocol': localDropProtocolVersion,
+              'features': localDropFeatures.toList(),
+            },
+          ).timeout(
+            _serverConnected
+                ? const Duration(seconds: 10)
+                : const Duration(seconds: 5),
+          );
       final body = await _responseBody(response);
+      if (_serverPreset?.id != preset.id || !_serverEnabled) return;
       if (response.statusCode != HttpStatus.ok) {
         throw HttpException(
           body.isEmpty ? 'The server rejected this device.' : body,
@@ -1023,6 +1054,7 @@ class LocalShareService {
         );
       }
       _serverError = null;
+      _setLocalDiscoveryActive(false);
       _publishDevices();
       if (_serverMode == 'relay') {
         unawaited(_pollServerRequests(preset));
@@ -1034,6 +1066,7 @@ class LocalShareService {
         _serverConnected = false;
         _serverSupportsFolders = false;
         _serverError = error.toString();
+        _setLocalDiscoveryActive(true);
         _publishDevices();
       }
     } finally {
@@ -1277,6 +1310,7 @@ class LocalShareService {
   }
 
   void _handleDatagram(Datagram datagram) {
+    if (!_localDiscoveryActive) return;
     try {
       final decoded = jsonDecode(utf8.decode(datagram.data));
       if (decoded is! Map<String, dynamic> || decoded['id'] == _deviceId) {
@@ -1353,7 +1387,7 @@ class LocalShareService {
   }
 
   void _broadcastPresence() {
-    if (!_started) return;
+    if (!_started || !_localDiscoveryActive) return;
     final socket = _discoverySocket;
     if (socket == null) {
       unawaited(_recoverDiscoverySocket());
@@ -1402,22 +1436,25 @@ class LocalShareService {
     if (_disposed || _healthCheckInProgress) return;
     _healthCheckInProgress = true;
     try {
-      final changed = await _refreshNetworkState();
-      if (changed) return;
-      if (_discoverySocket == null) {
-        await _recoverDiscoverySocket();
-      } else if (DateTime.now().difference(_lastBeaconAt) >
-          const Duration(seconds: 8)) {
-        _broadcastPresence();
-      }
-      final lastDatagram = _lastDatagramAt;
-      if (lastDatagram != null &&
-          DateTime.now().difference(lastDatagram) >
-              const Duration(seconds: 30)) {
-        // Peers stopped arriving even though the beacon is still sending. This
-        // happens when the UDP socket goes stale after sleep or when another
-        // process starts sharing the discovery port; rebinding reclaims it.
-        await _recoverDiscoverySocket();
+      if (_localDiscoveryActive) {
+        final changed = await _refreshNetworkState();
+        if (changed) return;
+        if (_discoverySocket == null) {
+          await _recoverDiscoverySocket();
+        } else if (DateTime.now().difference(_lastBeaconAt) >
+            const Duration(seconds: 8)) {
+          _broadcastPresence();
+        }
+        final lastDatagram = _lastDatagramAt;
+        if (lastDatagram != null &&
+            DateTime.now().difference(lastDatagram) >
+                const Duration(seconds: 30)) {
+          // Peers stopped arriving even though the beacon is still sending.
+          // This happens when the UDP socket goes stale after sleep or when
+          // another process starts sharing the discovery port; rebinding
+          // reclaims it.
+          await _recoverDiscoverySocket();
+        }
       }
       if (_server == null) await _recoverServer();
     } finally {
@@ -1471,7 +1508,12 @@ class LocalShareService {
   }
 
   Future<void> _recoverDiscoverySocket() async {
-    if (_disposed || !_started || _discoveryRecoveryInProgress) return;
+    if (_disposed ||
+        !_started ||
+        !_localDiscoveryActive ||
+        _discoveryRecoveryInProgress) {
+      return;
+    }
     final now = DateTime.now();
     if (now.difference(_lastDiscoveryRecoveryAt) < const Duration(seconds: 2)) {
       // Avoid hammering bind() when the port is held by another process. The
