@@ -1,0 +1,5 @@
+changelog v1.3.0:
+- Added a share menu option for Android.
+- Addded a transfer history log (Sent and Recieved). w/ an option to auto-clear entries.
+- Made the snackbar (notification popup) not cover the transfer ui.
+- Added a toggle to send files to multple devices at once
