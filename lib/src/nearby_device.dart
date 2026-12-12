@@ -214,13 +214,33 @@ class IncomingTransfer {
 }
 
 class ReceivedFile {
-  const ReceivedFile({required this.fileName, required this.path, this.folder});
+  const ReceivedFile({
+    required this.fileName,
+    required this.path,
+    this.folder,
+    this.senderName,
+    this.senderAddress,
+    this.relativePath,
+    this.size = 0,
+  });
 
   final String fileName;
   final String path;
 
   /// The folder that contains [path], when the platform can report one.
   final String? folder;
+
+  /// The name the sender gave the device, when it was provided.
+  final String? senderName;
+
+  /// The sender's network address, used when no name was provided.
+  final String? senderAddress;
+
+  /// The sender's relative path, including the shared folder name.
+  final String? relativePath;
+
+  /// The original size of the received file in bytes.
+  final int size;
 }
 
 String safeIncomingFileName(String input) {

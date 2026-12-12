@@ -1261,6 +1261,8 @@ class LocalShareService {
         fileName: fileName,
         relativePath: relativePath is String ? relativePath : null,
         originalSize: originalSize,
+        senderName: senderName,
+        senderAddress: preset.address,
         cancellation: cancellation,
         onProgress: reportProgress,
       );
@@ -1730,6 +1732,7 @@ class LocalShareService {
       compressed: compressedValue == 'true',
       senderAddress:
           request.connectionInfo?.remoteAddress.address ?? 'Unknown device',
+      senderName: senderName,
       cancellation: TransferCancellation(),
       expiresAt: DateTime.now().add(const Duration(minutes: 10)),
     );
@@ -1785,6 +1788,8 @@ class LocalShareService {
         fileName: upload.fileName,
         relativePath: upload.relativePath,
         originalSize: upload.originalSize,
+        senderAddress: upload.senderAddress,
+        senderName: upload.senderName,
         cancellation: cancellation,
         onProgress: reportProgress,
       );
@@ -1809,6 +1814,8 @@ class LocalShareService {
     required String fileName,
     String? relativePath,
     required int originalSize,
+    String? senderName,
+    String? senderAddress,
     TransferCancellation? cancellation,
     void Function(TransferProgress progress)? onProgress,
   }) async {
@@ -1928,6 +1935,10 @@ class LocalShareService {
         fileName: safeName,
         path: savedPath,
         folder: savedFolder.isEmpty ? null : savedFolder,
+        senderName: senderName,
+        senderAddress: senderAddress,
+        relativePath: relativePath,
+        size: originalSize,
       ),
     );
     return savedPath;
@@ -2027,6 +2038,7 @@ class _PendingUpload {
     required this.transferSize,
     required this.compressed,
     required this.senderAddress,
+    required this.senderName,
     required this.cancellation,
     required this.expiresAt,
   });
@@ -2037,6 +2049,7 @@ class _PendingUpload {
   final int transferSize;
   final bool compressed;
   final String senderAddress;
+  final String? senderName;
   final TransferCancellation cancellation;
   final DateTime expiresAt;
 }

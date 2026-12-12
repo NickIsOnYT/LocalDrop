@@ -35,6 +35,7 @@ class MainActivity : FlutterActivity() {
     )
 
     private val channelName = "localdrop/platform"
+    private val sharedHandledExtra = "localdrop_share_handled"
     private val folderPickerRequest = 4401
     private val notificationPermissionRequest = 4402
     private val batteryOptimizationRequest = 4403
@@ -45,21 +46,27 @@ class MainActivity : FlutterActivity() {
     private var notificationPermissionResult: MethodChannel.Result? = null
     private var notificationPermissionRequested = false
     private val pendingNotifications = mutableListOf<PendingNotification>()
+    private val pendingSharedFiles = mutableListOf<String>()
     private var platformChannel: MethodChannel? = null
     private var pendingOpenPath: String? = null
     private var pendingOpenFolder: String? = null
     private var pendingOpenFileName: String? = null
     private var notificationTargetScheduled = false
+    private var shareListenerReady = false
+    private var shareNotificationPending = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        clearStaleSharedFiles()
         captureNotificationTarget(intent)
+        captureSharedContent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         captureNotificationTarget(intent)
+        captureSharedContent(intent)
     }
 
     override fun onResume() {
@@ -81,6 +88,8 @@ class MainActivity : FlutterActivity() {
                     )
                     "getDeviceName" -> result.success(deviceName())
                     "getClipboard" -> getClipboard(result)
+                    "getSharedFiles" -> getSharedFiles(result)
+                    "shareReady" -> markShareListenerReady(result)
                     "ensureNotificationPermission" -> ensureNotificationPermission(result)
                     "showNotification" -> showNotification(call, result)
                     "pickSaveDirectory" -> pickSaveDirectory(result)
@@ -149,6 +158,176 @@ class MainActivity : FlutterActivity() {
         if (configured.isNotEmpty()) return configured
         val model = Build.MODEL?.trim().orEmpty()
         return if (model.isEmpty()) "Android device" else model
+    }
+
+    private fun getSharedFiles(result: MethodChannel.Result) {
+        val files = pendingSharedFiles.toList()
+        pendingSharedFiles.clear()
+        shareNotificationPending = false
+        if (files.isEmpty()) {
+            result.success(null)
+            return
+        }
+        result.success(
+            mapOf(
+                "files" to files,
+                "temporary" to true
+            )
+        )
+    }
+
+    private fun markShareListenerReady(result: MethodChannel.Result) {
+        shareListenerReady = true
+        result.success(null)
+        if (shareNotificationPending && pendingSharedFiles.isNotEmpty()) {
+            shareNotificationPending = false
+            notifySharedFilesAvailable()
+        }
+    }
+
+    private fun notifySharedFilesAvailable() {
+        if (!shareListenerReady) {
+            shareNotificationPending = true
+            return
+        }
+        val channel = platformChannel
+        if (channel == null) {
+            shareNotificationPending = true
+            return
+        }
+        try {
+            channel.invokeMethod("sharedFilesAvailable", null)
+        } catch (error: Exception) {
+            shareNotificationPending = true
+            Log.w("LocalDrop", "Could not notify Flutter about shared files", error)
+        }
+    }
+
+    private fun clearStaleSharedFiles() {
+        try {
+            val directory = File(cacheDir, "localdrop_shared")
+            directory.listFiles()?.forEach { entry ->
+                try {
+                    entry.deleteRecursively()
+                } catch (_: Exception) {
+                    // A stale file may still be in use; it is removed next time.
+                }
+            }
+        } catch (error: Exception) {
+            Log.w("LocalDrop", "Could not clear old shared files", error)
+        }
+    }
+
+    private fun captureSharedContent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) {
+            return
+        }
+        if (intent.getBooleanExtra(sharedHandledExtra, false)) return
+        intent.putExtra(sharedHandledExtra, true)
+
+        val uris = collectSharedUris(intent)
+        val text = collectSharedText(intent)
+        if (uris.isEmpty() && text.isNullOrBlank()) return
+
+        fileExecutor.execute {
+            val session = File(
+                cacheDir,
+                "localdrop_shared/${System.currentTimeMillis()}"
+            )
+            val paths = mutableListOf<String>()
+            try {
+                if (!session.mkdirs() && !session.exists()) {
+                    throw IllegalStateException(
+                        "Could not create a temporary share folder."
+                    )
+                }
+                for (uri in uris) {
+                    copyClipboardUri(uri, session)?.let(paths::add)
+                }
+                if (!text.isNullOrBlank()) {
+                    val target = uniqueClipboardFile(
+                        session,
+                        sanitizeClipboardName("Shared text.txt")
+                    )
+                    target.writeText(text)
+                    paths.add(target.absolutePath)
+                }
+            } catch (error: Exception) {
+                Log.w("LocalDrop", "Could not import shared content", error)
+            }
+            if (paths.isEmpty()) return@execute
+            runOnUiThread {
+                pendingSharedFiles.addAll(paths)
+                notifySharedFilesAvailable()
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun collectSharedUris(intent: Intent): List<Uri> {
+        val uris = LinkedHashSet<Uri>()
+        if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
+            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                ?.forEach { uri ->
+                    if (uri.isShareUri()) uris.add(uri)
+                }
+        } else {
+            intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                ?.let { uri ->
+                    if (uri.isShareUri()) uris.add(uri)
+                }
+        }
+        // Some senders put file URIs in string extras instead of the
+        // Parcelable EXTRA_STREAM contract. Accept those too.
+        intent.getStringArrayListExtra(Intent.EXTRA_STREAM)
+            ?.forEach { value -> addShareUriValue(value, uris) }
+        intent.getStringArrayExtra(Intent.EXTRA_STREAM)
+            ?.forEach { value -> addShareUriValue(value, uris) }
+        intent.getStringExtra(Intent.EXTRA_STREAM)
+            ?.let { value -> addShareUriValue(value, uris) }
+        intent.data?.let { uri ->
+            if (uri.isShareUri()) uris.add(uri)
+        }
+        val clip = intent.clipData
+        if (clip != null) {
+            for (index in 0 until clip.itemCount) {
+                clip.getItemAt(index).uri?.let { uri ->
+                    if (uri.isShareUri()) uris.add(uri)
+                }
+            }
+        }
+        return uris.toList()
+    }
+
+    private fun addShareUriValue(value: String, uris: MutableSet<Uri>) {
+        if (value.isBlank()) return
+        val uri = try {
+            Uri.parse(value)
+        } catch (_: Exception) {
+            return
+        }
+        if (uri.isShareUri()) uris.add(uri)
+    }
+
+    private fun Uri.isShareUri(): Boolean {
+        return scheme == "content" || scheme == "file"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun collectSharedText(intent: Intent): String? {
+        intent.getStringExtra(Intent.EXTRA_TEXT)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { return it }
+        val clip = intent.clipData
+        if (clip != null) {
+            for (index in 0 until clip.itemCount) {
+                val value = clip.getItemAt(index).text?.toString()
+                if (!value.isNullOrBlank()) return value
+            }
+        }
+        return null
     }
 
     private fun getClipboard(result: MethodChannel.Result) {
