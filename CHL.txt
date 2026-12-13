@@ -6,3 +6,4 @@ changelog v1.3.0:
 - The transfer notifications no longer appear when the app is open.
 - On Android, the transfer request notification now clears once the transfer succeeds.
 - The transfer request popup now disappears for the reciever when the request times out.
+- The send button now clears if the selected device(s) go offline
