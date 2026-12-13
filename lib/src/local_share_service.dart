@@ -53,6 +53,18 @@ class TransferCancelledException implements Exception {
   String toString() => 'The transfer was cancelled.';
 }
 
+/// Thrown to the sender when the recipient stops an incoming transfer.
+class RecipientCancelledTransfer implements Exception {
+  const RecipientCancelledTransfer({this.conflict = false});
+
+  final bool conflict;
+
+  @override
+  String toString() => conflict
+      ? 'The recipient cancelled the transfer because the file already exists.'
+      : 'The recipient cancelled the transfer.';
+}
+
 /// Lets the UI stop a transfer that is already in progress.
 class TransferCancellation {
   bool _cancelled = false;
@@ -110,6 +122,8 @@ class LocalShareService {
     required this.onIncomingProgress,
     required this.onIncomingTransferEnded,
     required this.onTransferReceived,
+    this.onIncomingTransferFailed,
+    this.onFileConflict = _autoRenameConflict,
     required this.saveDirectory,
   }) : _deviceName = deviceName, // ignore: prefer_initializing_formals
        _deviceId = _randomHex(16),
@@ -173,6 +187,19 @@ class LocalShareService {
   final void Function(IncomingTransferProgress progress) onIncomingProgress;
   final void Function(String fileName) onIncomingTransferEnded;
   final void Function(ReceivedFile file) onTransferReceived;
+
+  /// Called when a transfer stops before the file could be saved.
+  final void Function(
+    String fileName, {
+    required int size,
+    String? senderName,
+    required bool conflict,
+  })?
+  onIncomingTransferFailed;
+  final Future<IncomingFileConflictChoice> Function(
+    IncomingFileConflict conflict,
+  )
+  onFileConflict;
   final String? Function() saveDirectory;
   final String _deviceId;
   final String _token;
@@ -651,6 +678,12 @@ class LocalShareService {
     cancellation?.throwIfCancelled();
     final message = await _responseBody(upload);
     if (upload.statusCode != HttpStatus.ok) {
+      switch (upload.headers.value('X-LocalDrop-Cancelled')) {
+        case 'conflict':
+          throw const RecipientCancelledTransfer(conflict: true);
+        case 'true':
+          throw const RecipientCancelledTransfer();
+      }
       throw HttpException(
         message.isEmpty ? 'The recipient could not save the file.' : message,
         uri: uploadUri,
@@ -1149,7 +1182,14 @@ class LocalShareService {
         jsonBody: {'id': id, 'deviceId': _deviceId, 'accept': accepted},
       );
       if (response.statusCode != HttpStatus.ok) {
-        throw HttpException(await _responseBody(response));
+        final body = await _responseBody(response);
+        // The server removes a request that expired while the prompt was open.
+        // That is expected and should not surface as a connection error.
+        if (response.statusCode == HttpStatus.badRequest ||
+            response.statusCode == HttpStatus.notFound) {
+          return;
+        }
+        throw HttpException(body);
       }
     } on Exception catch (error) {
       _setServerError(error);
@@ -1278,6 +1318,22 @@ class LocalShareService {
       }
     } on TransferCancelledException {
       _completedRelayTransfers.add(id);
+      onIncomingTransferFailed?.call(
+        name,
+        size: originalSize,
+        senderName: senderName,
+        conflict: false,
+      );
+      await _finishRelayCancelled(preset, id);
+    } on IncomingFileConflictCancelled {
+      _completedRelayTransfers.add(id);
+      onIncomingTransferFailed?.call(
+        name,
+        size: originalSize,
+        senderName: senderName,
+        conflict: true,
+      );
+      await _finishRelayCancelled(preset, id, conflict: true);
     } on Exception catch (error) {
       if (cancellation.isCancelled) {
         _completedRelayTransfers.add(id);
@@ -1293,6 +1349,29 @@ class LocalShareService {
   void _setServerError(Object error) {
     _serverError = error.toString();
     _publishDevices();
+  }
+
+  Future<void> _finishRelayCancelled(
+    ServerPreset preset,
+    String id, {
+    bool conflict = false,
+  }) async {
+    try {
+      final finish = await _serverRequest(
+        preset,
+        'POST',
+        '/api/server/finish',
+        jsonBody: {
+          'id': id,
+          'deviceId': _deviceId,
+          'cancelled': true,
+          'reason': conflict ? 'conflict' : 'cancelled',
+        },
+      );
+      await _responseBody(finish);
+    } on Exception {
+      // The server will clean up the relayed file when it expires.
+    }
   }
 
   void _handleSocketEvent(RawDatagramSocket socket, RawSocketEvent event) {
@@ -1798,8 +1877,25 @@ class LocalShareService {
       await response.close();
       return;
     } on TransferCancelledException {
+      onIncomingTransferFailed?.call(
+        upload.relativePath ?? upload.fileName,
+        size: upload.originalSize,
+        senderName: upload.senderName,
+        conflict: false,
+      );
       response.statusCode = HttpStatus.badRequest;
+      response.headers.set('X-LocalDrop-Cancelled', 'true');
       response.write('The transfer was cancelled.');
+    } on IncomingFileConflictCancelled {
+      onIncomingTransferFailed?.call(
+        upload.relativePath ?? upload.fileName,
+        size: upload.originalSize,
+        senderName: upload.senderName,
+        conflict: true,
+      );
+      response.statusCode = HttpStatus.conflict;
+      response.headers.set('X-LocalDrop-Cancelled', 'conflict');
+      response.write('The recipient cancelled this transfer.');
     } catch (error) {
       response.statusCode = HttpStatus.internalServerError;
       response.write('The file could not be saved: $error');
@@ -1834,17 +1930,61 @@ class LocalShareService {
     final stagingDirectory = isAndroidTree
         ? await getTemporaryDirectory()
         : null;
+    final folderLabel = destination == null
+        ? 'LocalDrop Received'
+        : isAndroidTree
+        ? 'the selected folder'
+        : destination;
+
+    late final String resolvedName;
+    late final bool overwrite;
+    if (isAndroidTree) {
+      final tree = destination!;
+      final choice = await _resolveIncomingFileName(
+        fileName: safeName,
+        size: originalSize,
+        folderLabel: folderLabel,
+        senderName: senderName,
+        exists: (candidate) =>
+            _androidFileExists(tree, relativeDirectory, candidate),
+      );
+      resolvedName = choice.name;
+      overwrite = choice.overwrite;
+    } else {
+      final base =
+          destination ??
+          '${(await getApplicationDocumentsDirectory()).path}'
+              '${Platform.pathSeparator}LocalDrop Received';
+      final directory = relativeDirectory.isEmpty
+          ? base
+          : '$base${Platform.pathSeparator}$relativeDirectory';
+      final choice = await _resolveIncomingFileName(
+        fileName: safeName,
+        size: originalSize,
+        folderLabel: folderLabel,
+        senderName: senderName,
+        exists: (candidate) =>
+            File('$directory${Platform.pathSeparator}$candidate').exists(),
+      );
+      resolvedName = choice.name;
+      overwrite = choice.overwrite;
+    }
+    safeName = resolvedName;
+
     File? outputFile;
     IOSink? sink;
     var savedPath = '';
     var savedFolder = '';
+    var deletePartialOutput = true;
     try {
       try {
         outputFile = await _createOutputFile(
           safeName,
           destination: stagingDirectory?.path ?? destination,
           relativeDirectory: isAndroidTree ? null : relativeDirectory,
+          overwrite: isAndroidTree ? false : overwrite,
         );
+        if (!isAndroidTree && overwrite) deletePartialOutput = false;
       } on FileSystemException {
         // The configured save folder was deleted or is no longer writable.
         // Recreate it in the default location rather than failing the whole
@@ -1855,7 +1995,9 @@ class LocalShareService {
         outputFile = await _createOutputFile(
           safeName,
           relativeDirectory: relativeDirectory,
+          overwrite: overwrite,
         );
+        if (overwrite) deletePartialOutput = false;
       }
       sink = outputFile.openWrite();
       var receivedBytes = 0;
@@ -1898,6 +2040,7 @@ class LocalShareService {
                 'sourcePath': outputFile.path,
                 'fileName': safeName,
                 'relativeDirectory': relativeDirectory,
+                'overwrite': overwrite,
               }) ??
               (throw const FileSystemException(
                 'Android did not return the saved file location.',
@@ -1911,6 +2054,7 @@ class LocalShareService {
           final fallback = await _createOutputFile(
             safeName,
             relativeDirectory: relativeDirectory,
+            overwrite: overwrite,
           );
           await outputFile.copy(fallback.path);
           await outputFile.delete();
@@ -1924,7 +2068,9 @@ class LocalShareService {
       } on FileSystemException {
         _setError('Could not close the incomplete file ${outputFile?.path}.');
       }
-      if (outputFile != null && await outputFile.exists()) {
+      if (deletePartialOutput &&
+          outputFile != null &&
+          await outputFile.exists()) {
         await outputFile.delete();
       }
       rethrow;
@@ -1944,10 +2090,80 @@ class LocalShareService {
     return savedPath;
   }
 
+  Future<({String name, bool overwrite})> _resolveIncomingFileName({
+    required String fileName,
+    required int size,
+    required String folderLabel,
+    required String? senderName,
+    required Future<bool> Function(String candidate) exists,
+  }) async {
+    var candidate = fileName;
+    while (await exists(candidate)) {
+      final suggested = await _suggestAvailableName(candidate, exists);
+      final choice = await onFileConflict(
+        IncomingFileConflict(
+          fileName: candidate,
+          suggestedName: suggested,
+          size: size,
+          folderLabel: folderLabel,
+          senderName: senderName,
+        ),
+      );
+      switch (choice.action) {
+        case IncomingFileConflictAction.cancel:
+          throw const IncomingFileConflictCancelled();
+        case IncomingFileConflictAction.overwrite:
+          return (name: candidate, overwrite: true);
+        case IncomingFileConflictAction.rename:
+          final requested = (choice.fileName ?? '').trim();
+          if (requested.isEmpty) continue;
+          var sanitized = safeIncomingFileName(requested);
+          if (sanitized == candidate) {
+            sanitized = await _suggestAvailableName(candidate, exists);
+          }
+          candidate = sanitized;
+      }
+    }
+    return (name: candidate, overwrite: false);
+  }
+
+  Future<String> _suggestAvailableName(
+    String fileName,
+    Future<bool> Function(String candidate) exists,
+  ) async {
+    final dot = fileName.lastIndexOf('.');
+    final stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+    final extension = dot > 0 ? fileName.substring(dot) : '';
+    for (var suffix = 1; ; suffix++) {
+      final candidate = '$stem ($suffix)$extension';
+      if (!await exists(candidate)) return candidate;
+    }
+  }
+
+  Future<bool> _androidFileExists(
+    String treeUri,
+    String relativeDirectory,
+    String fileName,
+  ) async {
+    try {
+      return await _platformChannel.invokeMethod<bool>('fileExistsInTree', {
+            'treeUri': treeUri,
+            'relativeDirectory': relativeDirectory,
+            'fileName': fileName,
+          }) ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
   Future<File> _createOutputFile(
     String fileName, {
     String? destination,
     String? relativeDirectory,
+    bool overwrite = false,
   }) async {
     final defaultPath =
         destination ??
@@ -1963,16 +2179,18 @@ class LocalShareService {
       await _ensureDirectory(directory);
     }
 
+    final file = File('${directory.path}${Platform.pathSeparator}$fileName');
+    if (overwrite) return file;
     final dot = fileName.lastIndexOf('.');
     final stem = dot > 0 ? fileName.substring(0, dot) : fileName;
     final extension = dot > 0 ? fileName.substring(dot) : '';
-    var file = File('${directory.path}${Platform.pathSeparator}$fileName');
-    for (var suffix = 1; await file.exists(); suffix++) {
-      file = File(
+    var unique = file;
+    for (var suffix = 1; await unique.exists(); suffix++) {
+      unique = File(
         '${directory.path}${Platform.pathSeparator}$stem ($suffix)$extension',
       );
     }
-    return file;
+    return unique;
   }
 
   /// Creates [directory] and every missing parent. Some platforms report a
@@ -2053,3 +2271,7 @@ class _PendingUpload {
   final TransferCancellation cancellation;
   final DateTime expiresAt;
 }
+
+Future<IncomingFileConflictChoice> _autoRenameConflict(
+  IncomingFileConflict conflict,
+) async => IncomingFileConflictChoice.rename(conflict.suggestedName);

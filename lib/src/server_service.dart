@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'transfer_history.dart';
+
 class ServerClient {
   const ServerClient({
     required this.id,
@@ -20,6 +22,10 @@ class ServerClient {
 }
 
 class LocalDropServerService {
+  LocalDropServerService({this.onTransferLogged});
+
+  final void Function(TransferHistoryEntry entry)? onTransferLogged;
+
   static const _clientTimeout = Duration(seconds: 15);
   static const _requestTimeout = Duration(minutes: 2);
   static const _transferTimeout = Duration(hours: 2);
@@ -39,6 +45,7 @@ class LocalDropServerService {
   bool _allowInternet = false;
   String _accessKey = '';
   String? _lastError;
+  int _historyIdCounter = 0;
 
   Stream<List<ServerClient>> get clients => _clientsController.stream;
   bool get isRunning => _server != null;
@@ -366,6 +373,7 @@ class LocalDropServerService {
       senderId: sender.id,
       senderName: sender.name,
       recipientId: recipient.id,
+      recipientName: recipient.name,
       fileName: fileNameValue,
       relativePath: relativePath is String ? relativePath : null,
       originalSize: originalSize,
@@ -466,6 +474,7 @@ class LocalDropServerService {
     _transfers[item.ticket] = _RelayTransfer(
       id: item.ticket,
       recipientId: item.recipientId,
+      recipientName: item.recipientName,
       fileName: item.fileName,
       relativePath: item.relativePath,
       originalSize: item.originalSize,
@@ -474,6 +483,12 @@ class LocalDropServerService {
       senderName: item.senderName,
       file: file,
       createdAt: DateTime.now(),
+    );
+    _logTransfer(
+      direction: TransferDirection.received,
+      fileName: item.relativePath ?? item.fileName,
+      peerName: item.senderName,
+      size: item.originalSize,
     );
     await _writeJson(request.response, {'received': true});
   }
@@ -532,6 +547,8 @@ class LocalDropServerService {
     if (body == null) return;
     final id = body['id'];
     final deviceId = body['deviceId'];
+    final cancelled = body['cancelled'] == true;
+    final reason = body['reason'];
     final transfer = id is String ? _transfers[id] : null;
     if (transfer == null || transfer.recipientId != deviceId) {
       await _writeError(
@@ -543,6 +560,24 @@ class LocalDropServerService {
     }
     _transfers.remove(id);
     await _deleteTransferFile(transfer);
+    if (cancelled) {
+      _logTransfer(
+        direction: TransferDirection.sent,
+        fileName: transfer.relativePath ?? transfer.fileName,
+        peerName: transfer.recipientName,
+        size: transfer.originalSize,
+        status: reason == 'conflict'
+            ? TransferHistoryStatus.conflicted
+            : TransferHistoryStatus.cancelled,
+      );
+    } else {
+      _logTransfer(
+        direction: TransferDirection.sent,
+        fileName: transfer.relativePath ?? transfer.fileName,
+        peerName: transfer.recipientName,
+        size: transfer.originalSize,
+      );
+    }
     await _writeJson(request.response, {'finished': true});
   }
 
@@ -614,6 +649,31 @@ class LocalDropServerService {
       unawaited(_deleteTransferFile(transfer));
     }
     _publishClients();
+  }
+
+  void _logTransfer({
+    required TransferDirection direction,
+    required String fileName,
+    required String peerName,
+    required int size,
+    TransferHistoryStatus status = TransferHistoryStatus.completed,
+  }) {
+    final callback = onTransferLogged;
+    if (callback == null) return;
+    final timestamp = DateTime.now();
+    callback(
+      TransferHistoryEntry(
+        id:
+            'server-${timestamp.microsecondsSinceEpoch}-'
+            '${_historyIdCounter++}',
+        timestamp: timestamp,
+        direction: direction,
+        fileName: fileName.trim().isEmpty ? 'Unknown file' : fileName.trim(),
+        peerName: peerName.trim().isEmpty ? 'Unknown device' : peerName.trim(),
+        size: size,
+        status: status,
+      ),
+    );
   }
 
   void _publishClients() {
@@ -698,6 +758,7 @@ class _PendingRequest {
     required this.senderId,
     required this.senderName,
     required this.recipientId,
+    required this.recipientName,
     required this.fileName,
     required this.relativePath,
     required this.originalSize,
@@ -711,6 +772,7 @@ class _PendingRequest {
   final String senderId;
   final String senderName;
   final String recipientId;
+  final String recipientName;
   final String fileName;
   final String? relativePath;
   final int originalSize;
@@ -725,6 +787,7 @@ class _RelayTransfer {
   const _RelayTransfer({
     required this.id,
     required this.recipientId,
+    required this.recipientName,
     required this.fileName,
     required this.relativePath,
     required this.originalSize,
@@ -737,6 +800,7 @@ class _RelayTransfer {
 
   final String id;
   final String recipientId;
+  final String recipientName;
   final String fileName;
   final String? relativePath;
   final int originalSize;

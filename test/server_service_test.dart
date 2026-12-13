@@ -4,10 +4,12 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:localdrop/src/server_service.dart';
+import 'package:localdrop/src/transfer_history.dart';
 
 void main() {
   test('server authenticates devices and relays approved files', () async {
-    final service = LocalDropServerService();
+    final logged = <TransferHistoryEntry>[];
+    final service = LocalDropServerService(onTransferLogged: logged.add);
     final reserved = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final port = reserved.port;
     await reserved.close();
@@ -136,6 +138,10 @@ void main() {
     final uploaded = await uploadRequest.close();
     expect(uploaded.statusCode, HttpStatus.ok);
     await uploaded.drain<void>();
+    expect(logged, hasLength(1));
+    expect(logged.single.direction, TransferDirection.received);
+    expect(logged.single.fileName, 'sample.txt');
+    expect(logged.single.peerName, 'Sender');
 
     final inboxRequest = await client.getUrl(
       uri('/api/server/inbox?deviceId=recipient'),
@@ -167,6 +173,87 @@ void main() {
     }, key: accessKey);
     expect(finished.statusCode, HttpStatus.ok);
     await finished.drain<void>();
+    expect(logged, hasLength(2));
+    expect(logged.last.direction, TransferDirection.sent);
+    expect(logged.last.fileName, 'sample.txt');
+    expect(logged.last.peerName, 'Recipient');
+    expect(logged.last.status, TransferHistoryStatus.completed);
+
+    // A relayed transfer that the recipient stops on a name conflict is still
+    // recorded, marked as conflicted.
+    final retryRequest = await client.postUrl(uri('/api/server/request'));
+    final retryBody = utf8.encode(
+      jsonEncode({
+        'senderId': 'sender',
+        'recipientId': 'recipient',
+        'fileName': 'collision.txt',
+        'originalSize': 4,
+        'transferSize': 4,
+        'compressed': false,
+      }),
+    );
+    retryRequest
+      ..headers.set('X-LocalDrop-Key', accessKey)
+      ..headers.contentType = ContentType.json
+      ..contentLength = retryBody.length
+      ..add(retryBody);
+    final retryApproval = retryRequest.close();
+
+    Map<String, dynamic>? retryPending;
+    for (var attempt = 0; attempt < 50 && retryPending == null; attempt++) {
+      final requests = await client.getUrl(
+        uri('/api/server/requests?deviceId=recipient'),
+      );
+      requests.headers.set('X-LocalDrop-Key', accessKey);
+      final listed = await decode(await requests.close());
+      final items = listed['requests'] as List<Object?>;
+      if (items.isNotEmpty) {
+        retryPending = items.first as Map<String, dynamic>;
+        break;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(retryPending, isNotNull);
+
+    final retryDecision = await postJson('/api/server/decision', {
+      'id': retryPending!['id'] as String,
+      'deviceId': 'recipient',
+      'accept': true,
+    }, key: accessKey);
+    expect(retryDecision.statusCode, HttpStatus.ok);
+    await retryDecision.drain<void>();
+
+    final retryApproved = await decode(
+      await retryApproval.timeout(const Duration(seconds: 3)),
+    );
+    final retryTicket = retryApproved['ticket'] as String;
+    final retryUploadUri = Uri(
+      path: '/api/server/upload',
+      queryParameters: {'ticket': retryTicket, 'senderId': 'sender'},
+    );
+    final retryUpload = await client.postUrl(uri(retryUploadUri.toString()));
+    retryUpload
+      ..headers.set('X-LocalDrop-Key', accessKey)
+      ..contentLength = 4
+      ..add([1, 2, 3, 4]);
+    final retryUploaded = await retryUpload.close();
+    expect(retryUploaded.statusCode, HttpStatus.ok);
+    await retryUploaded.drain<void>();
+    expect(logged, hasLength(3));
+
+    final cancelled = await postJson('/api/server/finish', {
+      'id': retryTicket,
+      'deviceId': 'recipient',
+      'cancelled': true,
+      'reason': 'conflict',
+    }, key: accessKey);
+    expect(cancelled.statusCode, HttpStatus.ok);
+    await cancelled.drain<void>();
+    expect(logged, hasLength(4));
+    expect(logged.last.direction, TransferDirection.sent);
+    expect(logged.last.fileName, 'collision.txt');
+    expect(logged.last.peerName, 'Recipient');
+    expect(logged.last.status, TransferHistoryStatus.conflicted);
 
     service.setRelayMode(false);
     final heartbeat = await postJson('/api/server/heartbeat', const {

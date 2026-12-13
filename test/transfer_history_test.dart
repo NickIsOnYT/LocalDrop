@@ -27,6 +27,26 @@ void main() {
     expect(parsed.fileName, entry.fileName);
     expect(parsed.peerName, entry.peerName);
     expect(parsed.size, entry.size);
+    expect(parsed.status, TransferHistoryStatus.completed);
+  });
+
+  test('cancelled and conflicted statuses survive a JSON round trip', () {
+    final base = _entry(0, DateTime.utc(2026, 12, 12, 10, 30));
+    for (final status in [
+      TransferHistoryStatus.cancelled,
+      TransferHistoryStatus.conflicted,
+    ]) {
+      final entry = TransferHistoryEntry(
+        id: base.id,
+        timestamp: base.timestamp,
+        direction: base.direction,
+        fileName: base.fileName,
+        peerName: base.peerName,
+        size: base.size,
+        status: status,
+      );
+      expect(TransferHistoryEntry.tryFromJson(entry.toJson())?.status, status);
+    }
   });
 
   test('invalid history entries are ignored', () {
@@ -63,56 +83,40 @@ void main() {
         _entry(index, now.subtract(Duration(minutes: index))),
     ];
 
-    final retained = applyHistoryRetention(
-      entries,
-      HistoryRetention.latest25,
-      now: now,
-    );
+    final retained = applyHistoryRetention(entries, 25);
 
     expect(retained, hasLength(25));
     expect(retained.first.id, '0');
     expect(retained.last.id, '24');
   });
 
-  test('age limits remove old transfers', () {
-    final now = DateTime.utc(2026, 12, 12, 12);
-    final entries = [
-      _entry(0, now.subtract(const Duration(hours: 1))),
-      _entry(1, now.subtract(const Duration(days: 2))),
-      _entry(2, now.subtract(const Duration(days: 10))),
-    ];
-
-    final retained = applyHistoryRetention(
-      entries,
-      HistoryRetention.sevenDays,
-      now: now,
-    );
-
-    expect(retained.map((entry) => entry.id), ['0', '1']);
-  });
-
-  test('keep all leaves the history untouched', () {
+  test('no limit leaves the history untouched', () {
     final now = DateTime.utc(2026, 12, 12, 12);
     final entries = [
       _entry(0, now),
       _entry(1, now.subtract(const Duration(days: 400))),
     ];
 
-    final retained = applyHistoryRetention(
-      entries,
-      HistoryRetention.keepAll,
-      now: now,
-    );
+    final retained = applyHistoryRetention(entries, null);
 
     expect(retained, hasLength(2));
   });
 
-  test('retention names fall back to keep all', () {
+  test('saved settings migrate to a numeric limit', () {
+    expect(historyLimitFromSettings({'historyMaxEntries': 25}), 25);
+    expect(historyLimitFromSettings({'historyRetention': 'latest50'}), 50);
+    expect(historyLimitFromSettings({'historyRetention': 'sevenDays'}), isNull);
+    expect(historyLimitFromSettings({}), isNull);
+    expect(historyLimitFromSettings({'historyMaxEntries': 0}), isNull);
     expect(
-      historyRetentionFromName(HistoryRetention.latest50.name),
-      HistoryRetention.latest50,
+      historyLimitFromSettings({'historyMaxEntries': 999999}),
+      maxHistoryEntries,
     );
-    expect(historyRetentionFromName('unknown'), HistoryRetention.keepAll);
-    expect(historyRetentionFromName(null), HistoryRetention.keepAll);
+  });
+
+  test('history can be disabled in settings', () {
+    expect(historyEnabledFromSettings({'historyEnabled': false}), isFalse);
+    expect(historyEnabledFromSettings({'historyEnabled': true}), isTrue);
+    expect(historyEnabledFromSettings({}), isTrue);
   });
 }

@@ -32,6 +32,7 @@ class _HomeScreenState extends State<HomeScreen>
   static const MethodChannel _platformChannel = MethodChannel(
     'localdrop/platform',
   );
+  static const Duration _incomingRequestTimeout = Duration(minutes: 2);
 
   final TextEditingController _serverLabelController = TextEditingController();
   final TextEditingController _serverAddressController =
@@ -54,10 +55,11 @@ class _HomeScreenState extends State<HomeScreen>
     onIncomingProgress: _handleIncomingProgress,
     onIncomingTransferEnded: _handleIncomingTransferEnded,
     onTransferReceived: _showReceivedMessage,
+    onIncomingTransferFailed: _handleIncomingTransferFailed,
+    onFileConflict: _confirmFileConflict,
     saveDirectory: () => _saveDirectory,
   );
 
-  NearbyDevice? _selectedDevice;
   String? _saveDirectory;
   String? _serviceError;
   String? _settingsError;
@@ -91,11 +93,15 @@ class _HomeScreenState extends State<HomeScreen>
   ServerPresetStatus? _activeServerPresetStatus;
   Timer? _activeServerPresetTimer;
   int _activeServerPresetCheckId = 0;
-  HistoryRetention _historyRetention = HistoryRetention.keepAll;
-  Timer? _historyCleanupTimer;
+  bool _historyEnabled = true;
+  int? _historyLimit;
+  final TextEditingController _historyLimitController = TextEditingController();
   Future<void> _historySaveQueue = Future<void>.value();
   bool _historySaveQueued = false;
   int _historyIdCounter = 0;
+  bool _multiSelectEnabled = false;
+  final Map<String, NearbyDevice> _selectedDevices = <String, NearbyDevice>{};
+  final Map<String, int> _incomingRequestNotifications = <String, int>{};
   final GlobalKey<_ServerPresetListState> _serverPresetListKey =
       GlobalKey<_ServerPresetListState>();
   StreamSubscription<void>? _activationSubscription;
@@ -127,6 +133,47 @@ class _HomeScreenState extends State<HomeScreen>
     return false;
   }
 
+  List<NearbyDevice> get _sendTargets =>
+      _selectedDevices.values.toList(growable: false);
+
+  NearbyDevice? get _selectedDevice =>
+      _selectedDevices.length == 1 ? _selectedDevices.values.first : null;
+
+  void _clearDeviceSelection() {
+    _multiSelectEnabled = false;
+    _selectedDevices.clear();
+  }
+
+  void _toggleDeviceSelection(NearbyDevice device) {
+    setState(() {
+      if (!_multiSelectEnabled) {
+        if (_selectedDevices.containsKey(device.id)) {
+          _selectedDevices.clear();
+        } else {
+          _selectedDevices
+            ..clear()
+            ..[device.id] = device;
+        }
+        return;
+      }
+      if (_selectedDevices.remove(device.id) == null) {
+        _selectedDevices[device.id] = device;
+      }
+    });
+  }
+
+  void _setMultiSelectEnabled(bool enabled) {
+    setState(() {
+      _multiSelectEnabled = enabled;
+      if (!enabled && _selectedDevices.length > 1) {
+        final first = _selectedDevices.values.first;
+        _selectedDevices
+          ..clear()
+          ..[first.id] = first;
+      }
+    });
+  }
+
   @override
   void initState() {
     super.initState();
@@ -145,6 +192,10 @@ class _HomeScreenState extends State<HomeScreen>
     }
     if (!kIsWeb && Platform.isAndroid) {
       _platformChannel.setMethodCallHandler(_handlePlatformCall);
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      TransferNotifications.setAppActive(
+        lifecycle == null || lifecycle == AppLifecycleState.resumed,
+      );
       unawaited(_prepareSharedFileHandling());
     }
     unawaited(_initialize());
@@ -197,9 +248,8 @@ class _HomeScreenState extends State<HomeScreen>
         _runInBackground = settings['runInBackground'] == true;
         _startOnStartup = settings['startOnStartup'] == true;
         _startInTray = settings['startInTray'] == true;
-        _historyRetention = historyRetentionFromName(
-          settings['historyRetention'],
-        );
+        _historyEnabled = historyEnabledFromSettings(settings);
+        _historyLimit = historyLimitFromSettings(settings);
         final deviceName = settings['deviceName'];
         final savedName = deviceName is String ? deviceName.trim() : '';
         final hasSavedName =
@@ -254,6 +304,7 @@ class _HomeScreenState extends State<HomeScreen>
     }
     _deviceNameController.text = _deviceName;
     _transferPortController.text = _transferPort.toString();
+    _historyLimitController.text = _historyLimit?.toString() ?? '';
     if (mounted) setState(() {});
     if (!kIsWeb && Platform.isWindows) {
       await _syncStartupRegistration();
@@ -285,7 +336,8 @@ class _HomeScreenState extends State<HomeScreen>
           'runInBackground': _runInBackground,
           'startOnStartup': _startOnStartup,
           'startInTray': _startInTray,
-          'historyRetention': _historyRetention.name,
+          'historyEnabled': _historyEnabled,
+          'historyMaxEntries': _historyLimit,
           'saveDirectory': _saveDirectory,
           'useServer': _useServer,
           'activeServerPresetId': _activeServerPresetId,
@@ -304,9 +356,14 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _loadHistory() async {
+    if (!_historyEnabled) {
+      _history.clear();
+      _publishHistory();
+      return;
+    }
     try {
       final entries = await loadTransferHistory();
-      final retained = applyHistoryRetention(entries, _historyRetention);
+      final retained = applyHistoryRetention(entries, _historyLimit);
       _history
         ..clear()
         ..addAll(retained);
@@ -319,10 +376,10 @@ class _HomeScreenState extends State<HomeScreen>
         });
       }
     }
-    _configureHistoryCleanupTimer();
   }
 
   void _publishHistory() {
+    if (!mounted) return;
     _historyNotifier.value = List<TransferHistoryEntry>.unmodifiable(_history);
   }
 
@@ -345,7 +402,10 @@ class _HomeScreenState extends State<HomeScreen>
     required String fileName,
     required String peerName,
     required int size,
+    TransferHistoryStatus status = TransferHistoryStatus.completed,
   }) {
+    if (!_historyEnabled) return;
+    if (!mounted) return;
     final timestamp = DateTime.now();
     final entry = TransferHistoryEntry(
       id: '${timestamp.microsecondsSinceEpoch}-${_historyIdCounter++}',
@@ -354,19 +414,16 @@ class _HomeScreenState extends State<HomeScreen>
       fileName: fileName.trim().isEmpty ? 'Unknown file' : fileName.trim(),
       peerName: peerName.trim().isEmpty ? 'Unknown device' : peerName.trim(),
       size: size,
+      status: status,
     );
     _history.insert(0, entry);
-    _pruneHistory(now: timestamp);
+    _pruneHistory();
     _publishHistory();
     _queueHistorySave();
   }
 
-  bool _pruneHistory({DateTime? now}) {
-    final retained = applyHistoryRetention(
-      _history,
-      _historyRetention,
-      now: now,
-    );
+  bool _pruneHistory() {
+    final retained = applyHistoryRetention(_history, _historyLimit);
     if (retained.length == _history.length) return false;
     _history
       ..clear()
@@ -387,25 +444,47 @@ class _HomeScreenState extends State<HomeScreen>
     _queueHistorySave();
   }
 
-  Future<void> _setHistoryRetention(HistoryRetention retention) async {
-    if (_historyRetention == retention) return;
-    _historyRetention = retention;
+  void _removeHistoryEntry(String id) {
+    final removed = _history.length;
+    _history.removeWhere((entry) => entry.id == id);
+    if (_history.length == removed) return;
+    _publishHistory();
+    _queueHistorySave();
+  }
+
+  Future<void> _setHistoryEnabled(bool enabled) async {
+    if (_historyEnabled == enabled) return;
+    _historyEnabled = enabled;
+    if (!enabled) {
+      _history.clear();
+      _publishHistory();
+      _queueHistorySave();
+    }
+    await _saveSettings();
+  }
+
+  Future<void> _setHistoryLimitFromText(String value) async {
+    final trimmed = value.trim();
+    int? limit;
+    if (trimmed.isNotEmpty) {
+      final parsed = int.tryParse(trimmed);
+      if (parsed == null || parsed < 1) {
+        _showMessage(
+          'Enter a whole number of transfers to keep, or leave it empty.',
+        );
+        _historyLimitController.text = _historyLimit?.toString() ?? '';
+        return;
+      }
+      limit = parsed.clamp(1, maxHistoryEntries);
+    }
+    _historyLimitController.text = limit?.toString() ?? '';
+    if (_historyLimit == limit) return;
+    _historyLimit = limit;
     if (_pruneHistory()) {
       _publishHistory();
       _queueHistorySave();
     }
-    _configureHistoryCleanupTimer();
     await _saveSettings();
-  }
-
-  void _configureHistoryCleanupTimer() {
-    _historyCleanupTimer?.cancel();
-    _historyCleanupTimer = null;
-    if (_historyRetention.maxAge == null) return;
-    _historyCleanupTimer = Timer.periodic(
-      const Duration(minutes: 1),
-      (_) => _pruneHistoryIfNeeded(),
-    );
   }
 
   Future<void> _showTransferHistory() async {
@@ -414,7 +493,9 @@ class _HomeScreenState extends State<HomeScreen>
         builder: (context) => TransferHistoryScreen(
           entries: _historyNotifier,
           onClear: _clearHistory,
-          retentionLabel: _historyRetention.label,
+          onRemoveEntry: _removeHistoryEntry,
+          historyEnabled: _historyEnabled,
+          maxEntries: _historyLimit,
         ),
       ),
     );
@@ -701,8 +782,9 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     }
     setState(() {
       _useServer = enabled;
-      if (!enabled && _selectedDevice?.serverPresetId != null) {
-        _selectedDevice = null;
+      if (!enabled &&
+          _selectedDevices.values.any((d) => d.serverPresetId != null)) {
+        _clearDeviceSelection();
       }
     });
     _service.configureServer(enabled: _useServer, preset: _activeServerPreset);
@@ -713,10 +795,10 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     setState(() {
       _activeServerPresetId = preset.id;
       _activeServerPresetStatus = null;
-      if (_selectedDevice?.serverPresetId != null &&
-          _selectedDevice?.serverPresetId != preset.id) {
-        _selectedDevice = null;
-      }
+      _selectedDevices.removeWhere(
+        (_, device) =>
+            device.serverPresetId != null && device.serverPresetId != preset.id,
+      );
       _loadServerPresetFields(preset);
     });
     _service.configureServer(enabled: _useServer, preset: _activeServerPreset);
@@ -788,8 +870,8 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
         _activeServerPresetId = null;
         _activeServerPresetStatus = null;
         _useServer = false;
-        if (_selectedDevice?.serverPresetId != null) {
-          _selectedDevice = null;
+        if (_selectedDevices.values.any((d) => d.serverPresetId != null)) {
+          _clearDeviceSelection();
         }
       }
       if (_editingServerPresetId == preset.id) {
@@ -1073,16 +1155,29 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
 
   @override
   void onWindowFocus() {
+    TransferNotifications.setAppActive(true);
     unawaited(_service.ensureDiscovery());
   }
 
   @override
+  void onWindowBlur() {
+    TransferNotifications.setAppActive(false);
+  }
+
+  @override
+  void onWindowMinimize() {
+    TransferNotifications.setAppActive(false);
+  }
+
+  @override
   void onWindowRestore() {
+    TransferNotifications.setAppActive(true);
     unawaited(_service.ensureDiscovery());
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    TransferNotifications.setAppActive(state == AppLifecycleState.resumed);
     if (state == AppLifecycleState.resumed) {
       unawaited(_service.ensureDiscovery());
       _pruneHistoryIfNeeded();
@@ -1095,6 +1190,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       // Keep advertising right away so hidden windows do not look offline
       // while the interval beacon catches up.
       _service.refreshPresence();
+      TransferNotifications.setAppActive(false);
       unawaited(window.windowManager.hide());
     } else {
       unawaited(window.windowManager.destroy());
@@ -1129,6 +1225,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     }
     await window.windowManager.show();
     await window.windowManager.focus();
+    TransferNotifications.setAppActive(true);
     unawaited(_service.ensureDiscovery());
   }
 
@@ -1182,8 +1279,15 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       // waiting on a minimized or tray-hidden window.
       await _showWindow();
     }
+    final notificationKey = displayName;
+    int? notificationId;
+    if (!kIsWeb && Platform.isAndroid) {
+      notificationId = TransferNotifications.newId();
+      _incomingRequestNotifications[notificationKey] = notificationId;
+    }
     unawaited(
       TransferNotifications.show(
+        id: notificationId,
         title: 'Incoming file',
         body:
             '$sender wants to send $displayName. '
@@ -1195,40 +1299,140 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     );
 
     if (!mounted) return false;
-    return await showDialog<bool>(
-          context: context,
-          barrierDismissible: false,
-          builder: (context) => AlertDialog(
-            title: const Text('Incoming file'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  displayName,
-                  style: Theme.of(context).textTheme.titleMedium,
+    BuildContext? dialogContext;
+    final timeoutTimer = Timer(_incomingRequestTimeout, () {
+      final context = dialogContext;
+      if (context != null && context.mounted) {
+        Navigator.of(context, rootNavigator: true).pop(false);
+      }
+    });
+    var accepted = false;
+    try {
+      accepted =
+          await showDialog<bool>(
+            context: context,
+            barrierDismissible: false,
+            builder: (context) {
+              dialogContext = context;
+              return AlertDialog(
+                title: const Text('Incoming file'),
+                content: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      displayName,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 6),
+                    Text('From $sender'),
+                    const SizedBox(height: 4),
+                    Text(_formatBytes(transfer.size)),
+                    const SizedBox(height: 12),
+                    const Text('Save this item to LocalDrop Received?'),
+                  ],
                 ),
-                const SizedBox(height: 6),
-                Text('From $sender'),
-                const SizedBox(height: 4),
-                Text(_formatBytes(transfer.size)),
-                const SizedBox(height: 12),
-                const Text('Save this item to LocalDrop Received?'),
-              ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context, false),
-                child: const Text('Decline'),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context, false),
+                    child: const Text('Decline'),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(context, true),
+                    child: const Text('Accept'),
+                  ),
+                ],
+              );
+            },
+          ) ??
+          false;
+    } finally {
+      timeoutTimer.cancel();
+    }
+    if (!accepted) _clearIncomingRequestNotification(notificationKey);
+    return accepted;
+  }
+
+  Future<IncomingFileConflictChoice> _confirmFileConflict(
+    IncomingFileConflict conflict,
+  ) async {
+    if (!mounted) return const IncomingFileConflictChoice.cancel();
+    final controller = TextEditingController(text: conflict.suggestedName);
+    try {
+      final choice = await showDialog<IncomingFileConflictChoice>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => AlertDialog(
+          title: const Text('File already exists'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '"${conflict.fileName}" already exists'
+                '${conflict.folderLabel == null ? '' : ' in ${conflict.folderLabel}'}.',
               ),
-              FilledButton(
-                onPressed: () => Navigator.pop(context, true),
-                child: const Text('Accept'),
+              if (conflict.senderName != null &&
+                  conflict.senderName!.trim().isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Text(
+                  'From ${conflict.senderName}',
+                  style: const TextStyle(
+                    color: Color(0xFFADB3B7),
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 14),
+              const Text('Rename the incoming file to'),
+              const SizedBox(height: 6),
+              TextField(
+                controller: controller,
+                textInputAction: TextInputAction.done,
+                decoration: const InputDecoration(
+                  helperText: 'Overwrite replaces the existing file instead.',
+                ),
               ),
             ],
           ),
-        ) ??
-        false;
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(
+                context,
+                const IncomingFileConflictChoice.cancel(),
+              ),
+              child: const Text('Cancel transfer'),
+            ),
+            OutlinedButton(
+              onPressed: () {
+                final name = controller.text.trim();
+                if (name.isEmpty) return;
+                Navigator.pop(context, IncomingFileConflictChoice.rename(name));
+              },
+              child: const Text('Rename'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(
+                context,
+                const IncomingFileConflictChoice.overwrite(),
+              ),
+              child: const Text('Overwrite'),
+            ),
+          ],
+        ),
+      );
+      return choice ?? const IncomingFileConflictChoice.cancel();
+    } finally {
+      Future<void>.delayed(
+        const Duration(milliseconds: 400),
+        controller.dispose,
+      );
+    }
+  }
+
+  void _clearIncomingRequestNotification(String key) {
+    final id = _incomingRequestNotifications.remove(key);
+    if (id != null) unawaited(TransferNotifications.cancel(id));
   }
 
   void _handleIncomingProgress(IncomingTransferProgress update) {
@@ -1241,12 +1445,31 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   }
 
   void _handleIncomingTransferEnded(String fileName) {
+    _clearIncomingRequestNotification(fileName);
     if (!mounted || _receivingFile != fileName) return;
     setState(() {
       _receivingFile = null;
       _receiveProgress = null;
       _receiveCancellation = null;
     });
+  }
+
+  void _handleIncomingTransferFailed(
+    String fileName, {
+    required int size,
+    String? senderName,
+    required bool conflict,
+  }) {
+    final name = senderName?.trim();
+    _addHistoryEntry(
+      direction: TransferDirection.received,
+      fileName: fileName,
+      peerName: name == null || name.isEmpty ? 'Unknown device' : name,
+      size: size,
+      status: conflict
+          ? TransferHistoryStatus.conflicted
+          : TransferHistoryStatus.cancelled,
+    );
   }
 
   void _cancelReceive() {
@@ -1274,6 +1497,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   }
 
   void _showReceivedMessage(ReceivedFile file) {
+    _clearIncomingRequestNotification(file.relativePath ?? file.fileName);
     if (mounted) {
       setState(() {
         _receivingFile = null;
@@ -1527,90 +1751,103 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   }
 
   Future<void> _sendFiles() async {
-    final recipient = _selectedDevice;
-    if (recipient == null || _pendingItems.isEmpty) return;
+    final recipients = _sendTargets;
+    final items = List<_SendItem>.of(_pendingItems);
+    if (recipients.isEmpty || items.isEmpty) return;
 
-    if (_pendingItems.any((item) => item.isFolder) &&
-        !recipient.supportsFeature('folders')) {
-      _showMessage(
-        '${recipient.name} is using an older version of LocalDrop and '
-        'cannot receive folder transfers. Update LocalDrop on that device'
-        '${recipient.isRelay ? ' and LocalDrop Server' : ''} to the latest '
-        'version.',
-      );
-      return;
-    }
-    if (_compressBeforeSending && !recipient.supportsFeature('compression')) {
-      _showMessage(
-        '${recipient.name} does not support compression. Files will be sent '
-        'without it.',
-      );
-    }
-
-    var sentCount = 0;
-    while (_pendingItems.isNotEmpty && mounted) {
-      final item = _pendingItems.first;
-      if (item.isFolder) {
-        final files = item.folderFiles!;
-        while (files.isNotEmpty && mounted) {
-          final file = files.first;
-          final relativePath = _folderRelativePath(item.folder!, file);
-          final outcome = await _sendOneFile(
-            file,
-            recipient,
-            relativePath: relativePath,
-          );
-          if (outcome != _SendOutcome.sent) {
-            _reportSendOutcome(outcome);
-            return;
-          }
-          sentCount++;
-          _addHistoryEntry(
-            direction: TransferDirection.sent,
-            fileName: relativePath,
-            peerName: recipient.name,
-            size: await _historyFileSize(file),
-          );
-          if (mounted) setState(() => files.removeAt(0));
-        }
-        if (!mounted) return;
-        setState(() => _pendingItems.remove(item));
-        unawaited(_deleteTemporaryItem(item));
-        unawaited(
-          TransferNotifications.show(
-            title: 'Folder sent',
-            body: '${item.name} was sent to ${recipient.name}.',
-          ),
+    for (final recipient in recipients) {
+      if (items.any((item) => item.isFolder) &&
+          !recipient.supportsFeature('folders')) {
+        _showMessage(
+          '${recipient.name} is using an older version of LocalDrop and '
+          'cannot receive folder transfers. Update LocalDrop on that device'
+          '${recipient.isRelay ? ' and LocalDrop Server' : ''} to the latest '
+          'version.',
         );
+        return;
+      }
+    }
+    final compressionUnsupported = recipients
+        .where((recipient) => !recipient.supportsFeature('compression'))
+        .toList();
+    if (_compressBeforeSending && compressionUnsupported.isNotEmpty) {
+      _showMessage(
+        '${compressionUnsupported.map((device) => device.name).join(', ')} '
+        '${compressionUnsupported.length == 1 ? 'does' : 'do'} not support '
+        'compression. Those files will be sent without it.',
+      );
+    }
+
+    final outgoing =
+        <({File file, String name, String? relativePath, _SendItem item})>[];
+    for (final item in items) {
+      if (item.isFolder) {
+        for (final file in item.folderFiles!) {
+          outgoing.add((
+            file: file,
+            name: _folderRelativePath(item.folder!, file),
+            relativePath: _folderRelativePath(item.folder!, file),
+            item: item,
+          ));
+        }
       } else {
-        final file = item.file!;
-        final outcome = await _sendOneFile(file, recipient);
+        outgoing.add((
+          file: item.file!,
+          name: item.name,
+          relativePath: null,
+          item: item,
+        ));
+      }
+    }
+
+    for (final recipient in recipients) {
+      for (final entry in outgoing) {
+        if (!mounted) return;
+        final outcome = await _sendOneFile(
+          entry.file,
+          recipient,
+          relativePath: entry.relativePath,
+        );
         if (outcome != _SendOutcome.sent) {
+          await _logUnfinishedSend(outcome, entry, recipient);
           _reportSendOutcome(outcome);
           return;
         }
-        sentCount++;
         _addHistoryEntry(
           direction: TransferDirection.sent,
-          fileName: item.name,
+          fileName: entry.name,
           peerName: recipient.name,
-          size: await _historyFileSize(file),
-        );
-        if (!mounted) return;
-        setState(() => _pendingItems.remove(item));
-        unawaited(_deleteTemporaryItem(item));
-        unawaited(
-          TransferNotifications.show(
-            title: 'File sent',
-            body: '${item.name} was sent to ${recipient.name}.',
-          ),
+          size: await _historyFileSize(entry.file),
         );
       }
     }
 
-    if (mounted && sentCount > 0) {
-      _showMessage('Sent $sentCount ${sentCount == 1 ? 'file' : 'files'}');
+    if (!mounted) return;
+    setState(() {
+      _pendingItems.removeWhere(items.contains);
+    });
+    for (final item in items) {
+      unawaited(_deleteTemporaryItem(item));
     }
+    final targetLabel = recipients.length == 1
+        ? recipients.first.name
+        : '${recipients.length} devices';
+    unawaited(
+      TransferNotifications.show(
+        title: items.length == 1 ? 'File sent' : 'Files sent',
+        body:
+            '${items.length} ${items.length == 1 ? 'item' : 'items'} sent to '
+            '$targetLabel.',
+      ),
+    );
+    final itemCount = items.length;
+    final noun = items.every((item) => !item.isFolder)
+        ? (itemCount == 1 ? 'file' : 'files')
+        : (itemCount == 1 ? 'item' : 'items');
+    _showMessage(
+      'Sent $itemCount $noun'
+      '${recipients.length > 1 ? ' to ${recipients.length} devices' : ''}',
+    );
   }
 
   Future<_SendOutcome> _sendOneFile(
@@ -1642,6 +1879,11 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       return _SendOutcome.sent;
     } on TransferCancelledException {
       return _SendOutcome.cancelled;
+    } on RecipientCancelledTransfer catch (error) {
+      if (error.conflict && mounted) {
+        _showMessage('Could not send $fileName: $error');
+      }
+      return error.conflict ? _SendOutcome.conflicted : _SendOutcome.cancelled;
     } catch (error) {
       if (mounted) _showMessage('Could not send $fileName: $error');
       return _SendOutcome.failed;
@@ -1660,6 +1902,26 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     if (outcome == _SendOutcome.cancelled && mounted) {
       _showMessage('Transfer cancelled.');
     }
+  }
+
+  Future<void> _logUnfinishedSend(
+    _SendOutcome outcome,
+    ({File file, String name, String? relativePath, _SendItem item}) entry,
+    NearbyDevice recipient,
+  ) async {
+    if (outcome != _SendOutcome.cancelled &&
+        outcome != _SendOutcome.conflicted) {
+      return;
+    }
+    _addHistoryEntry(
+      direction: TransferDirection.sent,
+      fileName: entry.name,
+      peerName: recipient.name,
+      size: await _historyFileSize(entry.file),
+      status: outcome == _SendOutcome.conflicted
+          ? TransferHistoryStatus.conflicted
+          : TransferHistoryStatus.cancelled,
+    );
   }
 
   String _folderRelativePath(Directory folder, File file) {
@@ -1890,30 +2152,49 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
                       },
                     ),
                     const Divider(height: 28),
-                    const Text('Transfer history'),
-                    const SizedBox(height: 6),
-                    DropdownButtonFormField<HistoryRetention>(
-                      initialValue: _historyRetention,
-                      isExpanded: true,
-                      decoration: const InputDecoration(
-                        labelText: 'Auto-clear history',
-                        helperText:
-                            'Keep a limited number of transfers, or remove '
-                            'them after a set time.',
+                    SwitchListTile.adaptive(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Save transfer history'),
+                      subtitle: const Text(
+                        'Record files sent and received on this device.',
                       ),
-                      items: [
-                        for (final option in HistoryRetention.values)
-                          DropdownMenuItem(
-                            value: option,
-                            child: Text(option.label),
-                          ),
-                      ],
-                      onChanged: (value) async {
-                        if (value == null) return;
-                        await _setHistoryRetention(value);
+                      value: _historyEnabled,
+                      onChanged: (enabled) async {
+                        await _setHistoryEnabled(enabled);
                         if (context.mounted) setDialogState(() {});
                       },
                     ),
+                    if (_historyEnabled) ...[
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: _historyLimitController,
+                        keyboardType: TextInputType.number,
+                        textInputAction: TextInputAction.done,
+                        decoration: const InputDecoration(
+                          labelText: 'Keep latest transfers',
+                          helperText:
+                              'Enter how many transfers to keep, or leave this '
+                              'empty to keep them all.',
+                        ),
+                        onSubmitted: (value) async {
+                          await _setHistoryLimitFromText(value);
+                          if (context.mounted) setDialogState(() {});
+                        },
+                      ),
+                      const SizedBox(height: 8),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: OutlinedButton(
+                          onPressed: () async {
+                            await _setHistoryLimitFromText(
+                              _historyLimitController.text,
+                            );
+                            if (context.mounted) setDialogState(() {});
+                          },
+                          child: const Text('Update limit'),
+                        ),
+                      ),
+                    ],
                     const Divider(height: 28),
                     if (!kIsWeb && (Platform.isWindows || Platform.isAndroid))
                       SwitchListTile.adaptive(
@@ -1982,6 +2263,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
         },
       ),
     );
+    if (mounted) setState(() {});
   }
 
   @override
@@ -1993,7 +2275,6 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     }
     _activationSubscription?.cancel();
     _activeServerPresetTimer?.cancel();
-    _historyCleanupTimer?.cancel();
     _historyNotifier.dispose();
     if (!kIsWeb && Platform.isAndroid) {
       _platformChannel.setMethodCallHandler(null);
@@ -2004,6 +2285,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     _serverKeyController.dispose();
     _deviceNameController.dispose();
     _transferPortController.dispose();
+    _historyLimitController.dispose();
     unawaited(_service.dispose());
     super.dispose();
   }
@@ -2131,7 +2413,9 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
           border: Border(top: BorderSide(color: Color(0xFF303438))),
         ),
         padding: const EdgeInsets.fromLTRB(24, 12, 24, 16),
-        child: Center(
+        child: Align(
+          alignment: Alignment.topCenter,
+          heightFactor: 1,
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 1180),
             child: SizedBox(
@@ -2165,11 +2449,13 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
         ? _serverPresetStateColor(_activeServerPresetStatus?.state)
         : (hasError ? _statusOfflineColor : _statusOnlineColor);
     final statusPill = _StatusPill(label: statusLabel, color: statusColor);
-    final historyButton = IconButton(
-      onPressed: _showTransferHistory,
-      tooltip: 'Transfer history',
-      icon: const Icon(Icons.history_rounded),
-    );
+    final historyButton = _historyEnabled
+        ? IconButton(
+            onPressed: _showTransferHistory,
+            tooltip: 'Transfer history',
+            icon: const Icon(Icons.history_rounded),
+          )
+        : const SizedBox.shrink();
     final settingsButton = IconButton(
       onPressed: _showSettings,
       tooltip: 'Settings',
@@ -2293,7 +2579,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
           height: 50,
           child: FilledButton.icon(
             onPressed:
-                _selectedDevice != null &&
+                _selectedDevices.isNotEmpty &&
                     _pendingItems.isNotEmpty &&
                     _sendingFile == null
                 ? _sendFiles
@@ -2307,9 +2593,11 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
                   ),
             label: Text(
               _sendingFile ??
-                  (_selectedDevice == null
+                  (_selectedDevices.isEmpty
                       ? 'Choose a device to continue'
-                      : 'Send to ${_selectedDevice!.name}'),
+                      : _selectedDevices.length == 1
+                      ? 'Send to ${_selectedDevice!.name}'
+                      : 'Send to ${_selectedDevices.length} devices'),
               overflow: TextOverflow.ellipsis,
             ),
           ),
@@ -2439,7 +2727,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (favourites.isNotEmpty) ...[
-                  _SectionHeading(title: 'Favourite devices'),
+                  _buildDeviceHeading('Favourite devices'),
                   const SizedBox(height: 14),
                   for (final device in favourites)
                     Padding(
@@ -2448,7 +2736,9 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
                     ),
                   const SizedBox(height: 18),
                 ],
-                _SectionHeading(title: 'Nearby devices'),
+                favourites.isEmpty
+                    ? _buildDeviceHeading('Nearby devices')
+                    : const _SectionHeading(title: 'Nearby devices'),
                 const SizedBox(height: 14),
                 if (nearby.isEmpty)
                   _MessageCard(
@@ -2471,16 +2761,27 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     );
   }
 
+  Widget _buildDeviceHeading(String title) {
+    return Row(
+      children: [
+        Expanded(child: _SectionHeading(title: title)),
+        FilterChip(
+          label: const Text('Multi-send'),
+          selected: _multiSelectEnabled,
+          visualDensity: VisualDensity.compact,
+          onSelected: _sendingFile == null ? _setMultiSelectEnabled : null,
+        ),
+      ],
+    );
+  }
+
   Widget _buildDeviceTile(NearbyDevice device) {
     return _DeviceTile(
       device: device,
-      selected: _selectedDevice?.id == device.id,
+      selected: _selectedDevices.containsKey(device.id),
       favourite: _isFavouriteDevice(device),
       onToggleFavourite: () => _toggleFavouriteDevice(device),
-      onTap: () => setState(
-        () =>
-            _selectedDevice = _selectedDevice?.id == device.id ? null : device,
-      ),
+      onTap: () => _toggleDeviceSelection(device),
     );
   }
 }
@@ -2966,7 +3267,7 @@ String _formatBytes(int bytes) {
   return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
 }
 
-enum _SendOutcome { sent, cancelled, failed }
+enum _SendOutcome { sent, cancelled, conflicted, failed }
 
 class _SendItem {
   _SendItem.file(this.file, {this.temporary = false})

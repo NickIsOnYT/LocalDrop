@@ -9,6 +9,7 @@ TransferHistoryEntry _entry({
   required String fileName,
   required String peerName,
   required int size,
+  TransferHistoryStatus status = TransferHistoryStatus.completed,
 }) {
   return TransferHistoryEntry(
     id: id,
@@ -17,6 +18,7 @@ TransferHistoryEntry _entry({
     fileName: fileName,
     peerName: peerName,
     size: size,
+    status: status,
   );
 }
 
@@ -32,14 +34,16 @@ void main() {
         home: TransferHistoryScreen(
           entries: entries,
           onClear: () {},
-          retentionLabel: 'Keep all transfers',
+          onRemoveEntry: (_) {},
+          historyEnabled: true,
+          maxEntries: null,
         ),
       ),
     );
 
     expect(find.text('Transfer history'), findsOneWidget);
     expect(find.text('No transfers yet'), findsOneWidget);
-    expect(find.text('Auto-clear: Keep all transfers'), findsOneWidget);
+    expect(find.text('Keeping all transfers.'), findsOneWidget);
     final clearButton = find.widgetWithText(TextButton, 'Clear');
     expect(clearButton, findsOneWidget);
     expect(tester.widget<TextButton>(clearButton).onPressed, isNull);
@@ -60,17 +64,21 @@ void main() {
         fileName: 'photo.png',
         peerName: 'Pixel',
         size: 4096,
+        status: TransferHistoryStatus.conflicted,
       ),
     ]);
     addTearDown(entries.dispose);
     var cleared = false;
+    String? removedId;
 
     await tester.pumpWidget(
       MaterialApp(
         home: TransferHistoryScreen(
           entries: entries,
           onClear: () => cleared = true,
-          retentionLabel: 'Latest 25 transfers',
+          onRemoveEntry: (id) => removedId = id,
+          historyEnabled: true,
+          maxEntries: 25,
         ),
       ),
     );
@@ -79,6 +87,10 @@ void main() {
     expect(find.text('To NickPC'), findsOneWidget);
     expect(find.text('photo.png'), findsOneWidget);
     expect(find.text('From Pixel'), findsOneWidget);
+    expect(find.text('Name conflict'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Remove from history').first);
+    expect(removedId, '1');
 
     await tester.tap(find.widgetWithText(TextButton, 'Clear'));
     expect(cleared, isTrue);

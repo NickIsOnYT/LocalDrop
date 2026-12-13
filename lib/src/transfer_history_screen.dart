@@ -8,12 +8,24 @@ class TransferHistoryScreen extends StatelessWidget {
     super.key,
     required this.entries,
     required this.onClear,
-    required this.retentionLabel,
+    required this.onRemoveEntry,
+    required this.historyEnabled,
+    required this.maxEntries,
   });
 
   final ValueListenable<List<TransferHistoryEntry>> entries;
   final VoidCallback onClear;
-  final String retentionLabel;
+  final void Function(String id) onRemoveEntry;
+  final bool historyEnabled;
+  final int? maxEntries;
+
+  String get _retentionLabel {
+    if (!historyEnabled) return 'History is turned off in Settings.';
+    if (maxEntries == null) return 'Keeping all transfers.';
+    return maxEntries == 1
+        ? 'Keeping the latest transfer.'
+        : 'Keeping the latest $maxEntries transfers.';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -46,7 +58,7 @@ class TransferHistoryScreen extends StatelessWidget {
                 Padding(
                   padding: const EdgeInsets.fromLTRB(24, 16, 24, 4),
                   child: Text(
-                    'Auto-clear: $retentionLabel',
+                    _retentionLabel,
                     style: const TextStyle(
                       color: Color(0xFFADB3B7),
                       fontSize: 12,
@@ -57,14 +69,18 @@ class TransferHistoryScreen extends StatelessWidget {
                   child: ValueListenableBuilder<List<TransferHistoryEntry>>(
                     valueListenable: entries,
                     builder: (context, value, child) {
-                      if (value.isEmpty) return const _EmptyHistory();
+                      if (value.isEmpty) {
+                        return _EmptyHistory(historyEnabled: historyEnabled);
+                      }
                       return ListView.separated(
                         padding: const EdgeInsets.fromLTRB(24, 8, 24, 28),
                         itemCount: value.length,
                         separatorBuilder: (context, index) =>
                             const SizedBox(height: 8),
-                        itemBuilder: (context, index) =>
-                            _HistoryRow(entry: value[index]),
+                        itemBuilder: (context, index) => _HistoryRow(
+                          entry: value[index],
+                          onRemove: () => onRemoveEntry(value[index].id),
+                        ),
                       );
                     },
                   ),
@@ -79,7 +95,9 @@ class TransferHistoryScreen extends StatelessWidget {
 }
 
 class _EmptyHistory extends StatelessWidget {
-  const _EmptyHistory();
+  const _EmptyHistory({required this.historyEnabled});
+
+  final bool historyEnabled;
 
   @override
   Widget build(BuildContext context) {
@@ -96,14 +114,16 @@ class _EmptyHistory extends StatelessWidget {
             ),
             const SizedBox(height: 14),
             Text(
-              'No transfers yet',
+              historyEnabled ? 'No transfers yet' : 'History is turned off',
               style: Theme.of(context).textTheme.titleMedium,
             ),
             const SizedBox(height: 6),
-            const Text(
-              'Files you send and receive will appear here.',
+            Text(
+              historyEnabled
+                  ? 'Files you send and receive will appear here.'
+                  : 'Turn history back on in Settings to record new transfers.',
               textAlign: TextAlign.center,
-              style: TextStyle(color: Color(0xFFADB3B7), fontSize: 13),
+              style: const TextStyle(color: Color(0xFFADB3B7), fontSize: 13),
             ),
           ],
         ),
@@ -113,14 +133,25 @@ class _EmptyHistory extends StatelessWidget {
 }
 
 class _HistoryRow extends StatelessWidget {
-  const _HistoryRow({required this.entry});
+  const _HistoryRow({required this.entry, required this.onRemove});
 
   final TransferHistoryEntry entry;
+  final VoidCallback onRemove;
 
   @override
   Widget build(BuildContext context) {
     final sent = entry.direction == TransferDirection.sent;
-    final color = sent ? const Color(0xFFB7E27A) : const Color(0xFF82B1FF);
+    final unfinished = entry.status != TransferHistoryStatus.completed;
+    final color = unfinished
+        ? const Color(0xFFFFB86B)
+        : sent
+        ? const Color(0xFFB7E27A)
+        : const Color(0xFF82B1FF);
+    final statusLabel = switch (entry.status) {
+      TransferHistoryStatus.completed => null,
+      TransferHistoryStatus.cancelled => 'Cancelled',
+      TransferHistoryStatus.conflicted => 'Name conflict',
+    };
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -164,6 +195,17 @@ class _HistoryRow extends StatelessWidget {
                     fontSize: 12,
                   ),
                 ),
+                if (statusLabel != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    statusLabel,
+                    style: const TextStyle(
+                      color: Color(0xFFFFB86B),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -172,40 +214,29 @@ class _HistoryRow extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               Text(
-                _formatHistoryBytes(entry.size),
+                formatHistoryBytes(entry.size),
                 style: const TextStyle(color: Color(0xFFADB3B7), fontSize: 12),
               ),
               const SizedBox(height: 4),
               Text(
-                _formatHistoryTime(entry.timestamp),
+                formatHistoryTime(entry.timestamp),
                 style: const TextStyle(color: Color(0xFF7E8589), fontSize: 11),
               ),
             ],
+          ),
+          const SizedBox(width: 4),
+          IconButton(
+            onPressed: onRemove,
+            tooltip: 'Remove from history',
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(
+              Icons.close_rounded,
+              size: 18,
+              color: Color(0xFF7E8589),
+            ),
           ),
         ],
       ),
     );
   }
-}
-
-String _formatHistoryBytes(int bytes) {
-  if (bytes < 1024) return '$bytes B';
-  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-  if (bytes < 1024 * 1024 * 1024) {
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
-  }
-  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
-}
-
-String _formatHistoryTime(DateTime timestamp) {
-  final difference = DateTime.now().difference(timestamp);
-  if (difference.inSeconds < 60) return 'Just now';
-  if (difference.inMinutes < 60) return '${difference.inMinutes} min ago';
-  if (difference.inHours < 24) return '${difference.inHours} h ago';
-  if (difference.inDays == 1) return 'Yesterday';
-  if (difference.inDays < 7) return '${difference.inDays} days ago';
-  final local = timestamp.toLocal();
-  final month = local.month.toString().padLeft(2, '0');
-  final day = local.day.toString().padLeft(2, '0');
-  return '${local.year}-$month-$day';
 }

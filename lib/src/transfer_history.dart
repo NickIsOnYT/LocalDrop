@@ -3,64 +3,19 @@ import 'dart:io';
 
 import 'package:path_provider/path_provider.dart';
 
-/// The direction of a completed transfer.
+/// The direction of a transfer.
 enum TransferDirection { sent, received }
 
-/// How long completed transfers are kept in the history.
-enum HistoryRetention {
-  keepAll,
-  latest10,
-  latest25,
-  latest50,
-  latest100,
-  latest250,
-  oneDay,
-  sevenDays,
-  thirtyDays,
-  ninetyDays,
-}
+/// Whether a transfer finished, was cancelled, or stopped by a name conflict.
+enum TransferHistoryStatus { completed, cancelled, conflicted }
 
-extension HistoryRetentionDetails on HistoryRetention {
-  String get label => switch (this) {
-    HistoryRetention.keepAll => 'Keep all transfers',
-    HistoryRetention.latest10 => 'Keep latest 10 transfers',
-    HistoryRetention.latest25 => 'Keep latest 25 transfers',
-    HistoryRetention.latest50 => 'Keep latest 50 transfers',
-    HistoryRetention.latest100 => 'Keep latest 100 transfers',
-    HistoryRetention.latest250 => 'Keep latest 250 transfers',
-    HistoryRetention.oneDay => 'Clear after 1 day',
-    HistoryRetention.sevenDays => 'Clear after 7 days',
-    HistoryRetention.thirtyDays => 'Clear after 30 days',
-    HistoryRetention.ninetyDays => 'Clear after 90 days',
-  };
+/// The largest history limit a user can enter in Settings.
+const int maxHistoryEntries = 10000;
 
-  int? get maxEntries => switch (this) {
-    HistoryRetention.latest10 => 10,
-    HistoryRetention.latest25 => 25,
-    HistoryRetention.latest50 => 50,
-    HistoryRetention.latest100 => 100,
-    HistoryRetention.latest250 => 250,
-    _ => null,
-  };
+/// The default number of entries kept when the user turns on the limit.
+const int defaultHistoryEntries = 100;
 
-  Duration? get maxAge => switch (this) {
-    HistoryRetention.oneDay => const Duration(days: 1),
-    HistoryRetention.sevenDays => const Duration(days: 7),
-    HistoryRetention.thirtyDays => const Duration(days: 30),
-    HistoryRetention.ninetyDays => const Duration(days: 90),
-    _ => null,
-  };
-}
-
-HistoryRetention historyRetentionFromName(Object? value) {
-  if (value is String) {
-    for (final option in HistoryRetention.values) {
-      if (option.name == value) return option;
-    }
-  }
-  return HistoryRetention.keepAll;
-}
-
+/// A completed transfer, used by both the client and the server.
 class TransferHistoryEntry {
   const TransferHistoryEntry({
     required this.id,
@@ -69,6 +24,7 @@ class TransferHistoryEntry {
     required this.fileName,
     required this.peerName,
     required this.size,
+    this.status = TransferHistoryStatus.completed,
   });
 
   final String id;
@@ -77,6 +33,7 @@ class TransferHistoryEntry {
   final String fileName;
   final String peerName;
   final int size;
+  final TransferHistoryStatus status;
 
   Map<String, Object?> toJson() => {
     'id': id,
@@ -85,6 +42,7 @@ class TransferHistoryEntry {
     'fileName': fileName,
     'peerName': peerName,
     'size': size,
+    'status': status.name,
   };
 
   static TransferHistoryEntry? tryFromJson(Object? value) {
@@ -116,6 +74,16 @@ class TransferHistoryEntry {
       }
     }
     if (direction == null) return null;
+    final statusName = value['status'];
+    var status = TransferHistoryStatus.completed;
+    if (statusName is String) {
+      for (final candidate in TransferHistoryStatus.values) {
+        if (candidate.name == statusName) {
+          status = candidate;
+          break;
+        }
+      }
+    }
     return TransferHistoryEntry(
       id: id,
       timestamp: parsedTimestamp,
@@ -123,45 +91,93 @@ class TransferHistoryEntry {
       fileName: fileName,
       peerName: peerName,
       size: size,
+      status: status,
     );
   }
 }
 
-/// Removes entries that fall outside [retention].
+/// Whether transfer history recording is enabled in saved settings.
+bool historyEnabledFromSettings(Map<String, dynamic> settings) =>
+    settings['historyEnabled'] != false;
+
+/// Reads the client history limit from saved settings.
 ///
-/// [entries] must be ordered newest first.
+/// Older releases stored a `HistoryRetention`-style name such as `latest25`
+/// or `sevenDays`. The count presets are migrated to the equivalent number;
+/// age-based settings are migrated to "keep all" because the age options were
+/// removed.
+int? historyLimitFromSettings(Map<String, dynamic> settings) {
+  final direct = settings['historyMaxEntries'];
+  if (direct is int) {
+    if (direct <= 0) return null;
+    return direct.clamp(1, maxHistoryEntries);
+  }
+  final legacy = settings['historyRetention'];
+  if (legacy is String) {
+    const migrated = {
+      'latest10': 10,
+      'latest25': 25,
+      'latest50': 50,
+      'latest100': 100,
+      'latest250': 250,
+    };
+    final value = migrated[legacy];
+    if (value != null) return value;
+  }
+  return null;
+}
+
+/// Removes history entries beyond [maxEntries].
+///
+/// [entries] must be ordered newest first. A null limit keeps everything.
 List<TransferHistoryEntry> applyHistoryRetention(
   List<TransferHistoryEntry> entries,
-  HistoryRetention retention, {
-  DateTime? now,
-}) {
-  final maxAge = retention.maxAge;
-  final cutoff = maxAge == null
-      ? null
-      : (now ?? DateTime.now()).subtract(maxAge);
-  var kept = cutoff == null
-      ? List<TransferHistoryEntry>.of(entries)
-      : entries.where((entry) => !entry.timestamp.isBefore(cutoff)).toList();
-  final maxEntries = retention.maxEntries;
-  if (maxEntries != null && kept.length > maxEntries) {
-    kept = kept.sublist(0, maxEntries);
+  int? maxEntries,
+) {
+  if (maxEntries == null || entries.length <= maxEntries) {
+    return List<TransferHistoryEntry>.of(entries);
   }
-  return kept;
+  return entries.sublist(0, maxEntries);
 }
 
-Future<File> transferHistoryFile() async {
+String formatHistoryBytes(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  if (bytes < 1024 * 1024 * 1024) {
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+}
+
+String formatHistoryTime(DateTime timestamp) {
+  final difference = DateTime.now().difference(timestamp);
+  if (difference.inSeconds < 60) return 'Just now';
+  if (difference.inMinutes < 60) return '${difference.inMinutes} min ago';
+  if (difference.inHours < 24) return '${difference.inHours} h ago';
+  if (difference.inDays == 1) return 'Yesterday';
+  if (difference.inDays < 7) return '${difference.inDays} days ago';
+  final local = timestamp.toLocal();
+  final month = local.month.toString().padLeft(2, '0');
+  final day = local.day.toString().padLeft(2, '0');
+  return '${local.year}-$month-$day';
+}
+
+Future<File> _historyFile(String directoryName, String fileName) async {
   final support = await getApplicationSupportDirectory();
   final directory = Directory(
-    '${support.path}${Platform.pathSeparator}LocalDrop',
+    '${support.path}${Platform.pathSeparator}$directoryName',
   );
   await directory.create(recursive: true);
-  return File(
-    '${directory.path}${Platform.pathSeparator}transfer_history.json',
-  );
+  return File('${directory.path}${Platform.pathSeparator}$fileName');
 }
 
-Future<List<TransferHistoryEntry>> loadTransferHistory() async {
-  final file = await transferHistoryFile();
+Future<File> transferHistoryFile() =>
+    _historyFile('LocalDrop', 'transfer_history.json');
+
+Future<File> serverTransferHistoryFile() =>
+    _historyFile('LocalDropServer', 'transfer_history.json');
+
+Future<List<TransferHistoryEntry>> _loadHistoryFile(File file) async {
   if (!await file.exists()) return const [];
   final decoded = jsonDecode(await file.readAsString());
   if (decoded is! Map<String, dynamic> || decoded['entries'] is! List) {
@@ -176,8 +192,10 @@ Future<List<TransferHistoryEntry>> loadTransferHistory() async {
   return entries;
 }
 
-Future<void> saveTransferHistory(List<TransferHistoryEntry> entries) async {
-  final file = await transferHistoryFile();
+Future<void> _saveHistoryFile(
+  File file,
+  List<TransferHistoryEntry> entries,
+) async {
   await file.writeAsString(
     jsonEncode({
       'entries': entries.map((entry) => entry.toJson()).toList(growable: false),
@@ -185,3 +203,16 @@ Future<void> saveTransferHistory(List<TransferHistoryEntry> entries) async {
     flush: true,
   );
 }
+
+Future<List<TransferHistoryEntry>> loadTransferHistory() async =>
+    _loadHistoryFile(await transferHistoryFile());
+
+Future<void> saveTransferHistory(List<TransferHistoryEntry> entries) async =>
+    _saveHistoryFile(await transferHistoryFile(), entries);
+
+Future<List<TransferHistoryEntry>> loadServerTransferHistory() async =>
+    _loadHistoryFile(await serverTransferHistoryFile());
+
+Future<void> saveServerTransferHistory(
+  List<TransferHistoryEntry> entries,
+) async => _saveHistoryFile(await serverTransferHistoryFile(), entries);

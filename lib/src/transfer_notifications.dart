@@ -13,6 +13,27 @@ class TransferNotifications {
 
   static LocalNotification? _lastWindowsNotification;
   static bool _windowsInitialized = false;
+  static bool _appActive = false;
+  static int _notificationIdCounter =
+      DateTime.now().millisecondsSinceEpoch % 100000;
+
+  /// Whether the app window is currently in front of the user.
+  static void setAppActive(bool active) {
+    _appActive = active;
+  }
+
+  /// Allocates an Android notification ID that can later be cancelled.
+  static int newId() => 1000 + (_notificationIdCounter++ % 100000000);
+
+  /// Removes a previously shown Android notification.
+  static Future<void> cancel(int id) async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<void>('cancelNotification', {'id': id});
+    } on Object {
+      // Notifications are optional.
+    }
+  }
 
   static Future<void> initialize() async {
     if (kIsWeb || !Platform.isWindows) return;
@@ -50,9 +71,10 @@ class TransferNotifications {
     String? path,
     String? folder,
     String? fileName,
+    int? id,
     VoidCallback? onActivate,
   }) async {
-    if (kIsWeb) return;
+    if (kIsWeb || _appActive) return;
     try {
       if (Platform.isWindows) {
         await _initializeWindows();
@@ -76,6 +98,7 @@ class TransferNotifications {
         await _channel.invokeMethod<bool>('showNotification', {
           'title': title,
           'body': body,
+          'id': ?id,
           'path': ?path,
           'folder': ?folder,
           'fileName': ?fileName,

@@ -243,6 +243,54 @@ class ReceivedFile {
   final int size;
 }
 
+/// What to do when a received file has the same name as an existing file.
+enum IncomingFileConflictAction { overwrite, rename, cancel }
+
+/// Details about a received file whose name already exists on disk.
+class IncomingFileConflict {
+  const IncomingFileConflict({
+    required this.fileName,
+    required this.suggestedName,
+    required this.size,
+    this.folderLabel,
+    this.senderName,
+  });
+
+  final String fileName;
+  final String suggestedName;
+  final int size;
+  final String? folderLabel;
+  final String? senderName;
+}
+
+/// The user's answer to an [IncomingFileConflict].
+class IncomingFileConflictChoice {
+  const IncomingFileConflictChoice(this.action, {this.fileName});
+
+  const IncomingFileConflictChoice.overwrite()
+    : action = IncomingFileConflictAction.overwrite,
+      fileName = null;
+
+  IncomingFileConflictChoice.rename(String name)
+    : action = IncomingFileConflictAction.rename,
+      fileName = name;
+
+  const IncomingFileConflictChoice.cancel()
+    : action = IncomingFileConflictAction.cancel,
+      fileName = null;
+
+  final IncomingFileConflictAction action;
+  final String? fileName;
+}
+
+/// Thrown when the user cancels a receive because of a file-name conflict.
+class IncomingFileConflictCancelled implements Exception {
+  const IncomingFileConflictCancelled();
+
+  @override
+  String toString() => 'The incoming file was cancelled.';
+}
+
 String safeIncomingFileName(String input) {
   final baseName = input.split(RegExp(r'[/\\]')).last;
   var safeName = baseName

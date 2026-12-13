@@ -31,7 +31,8 @@ class MainActivity : FlutterActivity() {
         val body: String,
         val path: String?,
         val folder: String?,
-        val fileName: String?
+        val fileName: String?,
+        val id: Int
     )
 
     private val channelName = "localdrop/platform"
@@ -92,8 +93,10 @@ class MainActivity : FlutterActivity() {
                     "shareReady" -> markShareListenerReady(result)
                     "ensureNotificationPermission" -> ensureNotificationPermission(result)
                     "showNotification" -> showNotification(call, result)
+                    "cancelNotification" -> cancelNotification(call, result)
                     "pickSaveDirectory" -> pickSaveDirectory(result)
                     "saveFileToTree" -> saveFileToTree(call, result)
+                    "fileExistsInTree" -> fileExistsInTree(call, result)
                     else -> result.notImplemented()
                 }
             }
@@ -268,25 +271,11 @@ class MainActivity : FlutterActivity() {
     @Suppress("DEPRECATION")
     private fun collectSharedUris(intent: Intent): List<Uri> {
         val uris = LinkedHashSet<Uri>()
-        if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
-            intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
-                ?.forEach { uri ->
-                    if (uri.isShareUri()) uris.add(uri)
-                }
-        } else {
-            intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-                ?.let { uri ->
-                    if (uri.isShareUri()) uris.add(uri)
-                }
-        }
-        // Some senders put file URIs in string extras instead of the
-        // Parcelable EXTRA_STREAM contract. Accept those too.
-        intent.getStringArrayListExtra(Intent.EXTRA_STREAM)
-            ?.forEach { value -> addShareUriValue(value, uris) }
-        intent.getStringArrayExtra(Intent.EXTRA_STREAM)
-            ?.forEach { value -> addShareUriValue(value, uris) }
-        intent.getStringExtra(Intent.EXTRA_STREAM)
-            ?.let { value -> addShareUriValue(value, uris) }
+        // EXTRA_STREAM is a Uri for ACTION_SEND and an ArrayList<Uri> for
+        // ACTION_SEND_MULTIPLE, but some senders store strings or arrays in
+        // the same extra. Read it as a plain Object so a mismatched type can
+        // never raise a ClassCastException.
+        addSharedExtra(intent.extras?.get(Intent.EXTRA_STREAM), uris)
         intent.data?.let { uri ->
             if (uri.isShareUri()) uris.add(uri)
         }
@@ -299,6 +288,16 @@ class MainActivity : FlutterActivity() {
             }
         }
         return uris.toList()
+    }
+
+    private fun addSharedExtra(value: Any?, uris: MutableSet<Uri>) {
+        when (value) {
+            null -> return
+            is Uri -> if (value.isShareUri()) uris.add(value)
+            is String -> addShareUriValue(value, uris)
+            is Array<*> -> value.forEach { addSharedExtra(it, uris) }
+            is Iterable<*> -> value.forEach { addSharedExtra(it, uris) }
+        }
     }
 
     private fun addShareUriValue(value: String, uris: MutableSet<Uri>) {
@@ -615,16 +614,32 @@ class MainActivity : FlutterActivity() {
         val path = call.argument<String>("path")?.takeIf { it.isNotBlank() }
         val folder = call.argument<String>("folder")?.takeIf { it.isNotBlank() }
         val fileName = call.argument<String>("fileName")?.takeIf { it.isNotBlank() }
+        val id = call.argument<Int>("id")
+            ?: (System.currentTimeMillis() % Int.MAX_VALUE).toInt()
         if (!hasNotificationPermission()) {
             pendingNotifications.add(
-                PendingNotification(title, body, path, folder, fileName)
+                PendingNotification(title, body, path, folder, fileName, id)
             )
             requestNotificationPermissionIfNeeded()
             result.success(false)
             return
         }
-        postNotification(title, body, path, folder, fileName)
+        postNotification(title, body, path, folder, fileName, id)
         result.success(true)
+    }
+
+    private fun cancelNotification(
+        call: io.flutter.plugin.common.MethodCall,
+        result: MethodChannel.Result
+    ) {
+        val id = call.argument<Int>("id")
+        if (id == null) {
+            result.error("invalid_arguments", "A notification ID is required.", null)
+            return
+        }
+        pendingNotifications.removeAll { it.id == id }
+        getSystemService(NotificationManager::class.java).cancel(id)
+        result.success(null)
     }
 
     private fun postNotification(
@@ -632,10 +647,10 @@ class MainActivity : FlutterActivity() {
         body: String,
         path: String? = null,
         folder: String? = null,
-        fileName: String? = null
+        fileName: String? = null,
+        notificationId: Int = (System.currentTimeMillis() % Int.MAX_VALUE).toInt()
     ) {
         ensureNotificationChannel()
-        val notificationId = (System.currentTimeMillis() % Int.MAX_VALUE).toInt()
         val openIntent = Intent(this, MainActivity::class.java).apply {
             action = "$packageName.OPEN_NOTIFICATION"
             data = Uri.parse("localdrop://notification/$notificationId")
@@ -834,6 +849,7 @@ class MainActivity : FlutterActivity() {
         val sourcePath = call.argument<String>("sourcePath")
         val fileName = call.argument<String>("fileName")
         val relativeDirectory = call.argument<String>("relativeDirectory")
+        val overwrite = call.argument<Boolean>("overwrite") ?: false
         if (treeUri == null || sourcePath.isNullOrBlank() || fileName.isNullOrBlank()) {
             result.error("invalid_arguments", "A folder, source file, and name are required.", null)
             return
@@ -842,17 +858,31 @@ class MainActivity : FlutterActivity() {
         fileExecutor.execute {
             var destination: Uri? = null
             try {
-                destination = createUniqueDocument(treeUri, relativeDirectory, fileName)
+                val parent = resolveDirectory(treeUri, relativeDirectory)
+                destination = if (overwrite) {
+                    findDocument(parent, fileName) ?: createUniqueDocument(
+                        treeUri,
+                        relativeDirectory,
+                        fileName
+                    )
+                } else {
+                    createUniqueDocument(treeUri, relativeDirectory, fileName)
+                }
                 val input = File(sourcePath).inputStream()
-                val output = contentResolver.openOutputStream(destination)
-                    ?: throw IllegalStateException("Could not open the selected folder.")
+                val output = contentResolver.openOutputStream(
+                    destination,
+                    if (overwrite) "wt" else "w"
+                ) ?: throw IllegalStateException("Could not open the selected folder.")
                 input.use { source -> output.use { target -> source.copyTo(target) } }
                 val savedUri = destination.toString()
                 runOnUiThread { result.success(savedUri) }
             } catch (error: Exception) {
                 val cleanupError = try {
-                    destination?.let {
-                        DocumentsContract.deleteDocument(contentResolver, it)
+                    // Only delete the document when it was created by this call.
+                    if (!overwrite) {
+                        destination?.let {
+                            DocumentsContract.deleteDocument(contentResolver, it)
+                        }
                     }
                     null
                 } catch (cleanupException: Exception) {
@@ -867,6 +897,72 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
+    }
+
+    private fun fileExistsInTree(
+        call: io.flutter.plugin.common.MethodCall,
+        result: MethodChannel.Result
+    ) {
+        val treeUri = call.argument<String>("treeUri")?.let(Uri::parse)
+        val fileName = call.argument<String>("fileName")
+        val relativeDirectory = call.argument<String>("relativeDirectory")
+        if (treeUri == null || fileName.isNullOrBlank()) {
+            result.error("invalid_arguments", "A folder and file name are required.", null)
+            return
+        }
+        fileExecutor.execute {
+            val exists = try {
+                val parent = resolveDirectory(treeUri, relativeDirectory)
+                documentExists(parent, fileName)
+            } catch (error: Exception) {
+                Log.w("LocalDrop", "Could not check the save folder", error)
+                false
+            }
+            runOnUiThread { result.success(exists) }
+        }
+    }
+
+    private fun findDocument(parentUri: Uri, fileName: String): Uri? {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+            parentUri,
+            DocumentsContract.getDocumentId(parentUri)
+        )
+        contentResolver.query(
+            childrenUri,
+            arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+            ),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            val idColumn = cursor.getColumnIndex(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID
+            )
+            val nameColumn = cursor.getColumnIndex(
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME
+            )
+            val mimeColumn = cursor.getColumnIndex(
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+            )
+            while (cursor.moveToNext()) {
+                if (idColumn < 0 || nameColumn < 0) continue
+                if (cursor.getString(nameColumn) != fileName) continue
+                if (mimeColumn >= 0 &&
+                    cursor.getString(mimeColumn) ==
+                    DocumentsContract.Document.MIME_TYPE_DIR
+                ) {
+                    continue
+                }
+                return DocumentsContract.buildDocumentUriUsingTree(
+                    parentUri,
+                    cursor.getString(idColumn)
+                )
+            }
+        }
+        return null
     }
 
     private fun createUniqueDocument(
@@ -1041,7 +1137,8 @@ class MainActivity : FlutterActivity() {
                 notification.body,
                 notification.path,
                 notification.folder,
-                notification.fileName
+                notification.fileName,
+                notification.id
             )
         }
     }

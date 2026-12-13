@@ -12,6 +12,8 @@ import 'package:tray_manager/tray_manager.dart' as tray;
 import 'package:window_manager/window_manager.dart' as window;
 
 import 'server_service.dart';
+import 'transfer_history.dart';
+import 'transfer_history_screen.dart';
 
 class ServerScreen extends StatefulWidget {
   const ServerScreen({super.key});
@@ -26,13 +28,23 @@ class _ServerScreenState extends State<ServerScreen>
     'localdrop/platform',
   );
 
-  final LocalDropServerService _server = LocalDropServerService();
+  late final LocalDropServerService _server = LocalDropServerService(
+    onTransferLogged: _addHistoryEntry,
+  );
   final TextEditingController _portController = TextEditingController(
     text: '45823',
   );
   final TextEditingController _accessKeyController = TextEditingController();
   final TextEditingController _addressController = TextEditingController();
   final TextEditingController _serverLabelController = TextEditingController();
+  final TextEditingController _historyLimitController = TextEditingController();
+  final List<TransferHistoryEntry> _history = [];
+  final ValueNotifier<List<TransferHistoryEntry>> _historyNotifier =
+      ValueNotifier<List<TransferHistoryEntry>>(const []);
+  Future<void> _historySaveQueue = Future<void>.value();
+  bool _historySaveQueued = false;
+  bool _historyEnabled = true;
+  int? _historyLimit;
   bool _isRunning = false;
   bool _relayMode = true;
   bool _allowInternet = false;
@@ -66,6 +78,7 @@ class _ServerScreenState extends State<ServerScreen>
       );
     }
     await _loadSettings();
+    await _loadHistory();
     await _refreshLocalAddress();
     if (_supportsDesktopOptions) {
       await _syncStartupRegistration();
@@ -119,12 +132,15 @@ class _ServerScreenState extends State<ServerScreen>
             : _generateKey();
         _certificatePath = certificatePath is String ? certificatePath : null;
         _privateKeyPath = privateKeyPath is String ? privateKeyPath : null;
+        _historyEnabled = historyEnabledFromSettings(decoded);
+        _historyLimit = historyLimitFromSettings(decoded);
       } else {
         _accessKey = _generateKey();
         _serverLabel = Platform.localHostname;
       }
       _accessKeyController.text = _accessKey;
       _serverLabelController.text = _serverLabel;
+      _historyLimitController.text = _historyLimit?.toString() ?? '';
       await _saveSettings();
     } on FileSystemException catch (error) {
       _error = 'Could not load server settings: $error';
@@ -148,6 +164,8 @@ class _ServerScreenState extends State<ServerScreen>
           'accessKey': _accessKey,
           'certificatePath': _certificatePath,
           'privateKeyPath': _privateKeyPath,
+          'historyEnabled': _historyEnabled,
+          'historyMaxEntries': _historyLimit,
         }),
         flush: true,
       );
@@ -155,6 +173,133 @@ class _ServerScreenState extends State<ServerScreen>
       if (!mounted) return;
       setState(() => _error = 'Could not save server settings: $error');
     }
+  }
+
+  Future<void> _loadHistory() async {
+    if (!_historyEnabled) {
+      _publishHistory();
+      return;
+    }
+    try {
+      final entries = await loadServerTransferHistory();
+      final retained = applyHistoryRetention(entries, _historyLimit);
+      _history
+        ..clear()
+        ..addAll(retained);
+      _publishHistory();
+      if (retained.length != entries.length) _queueHistorySave();
+    } on Exception catch (error) {
+      if (mounted) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _showMessage('Could not load server history: $error');
+        });
+      }
+    }
+  }
+
+  void _publishHistory() {
+    if (!mounted) return;
+    _historyNotifier.value = List<TransferHistoryEntry>.unmodifiable(_history);
+  }
+
+  void _queueHistorySave() {
+    if (_historySaveQueued) return;
+    _historySaveQueued = true;
+    _historySaveQueue = _historySaveQueue.then((_) async {
+      _historySaveQueued = false;
+      final snapshot = List<TransferHistoryEntry>.unmodifiable(_history);
+      try {
+        await saveServerTransferHistory(snapshot);
+      } catch (error) {
+        if (mounted) _showMessage('Could not save server history: $error');
+      }
+    });
+  }
+
+  void _addHistoryEntry(TransferHistoryEntry entry) {
+    if (!_historyEnabled) return;
+    if (!mounted) return;
+    _history.insert(0, entry);
+    if (_pruneHistory()) {
+      _publishHistory();
+      _queueHistorySave();
+      return;
+    }
+    _publishHistory();
+    _queueHistorySave();
+  }
+
+  bool _pruneHistory() {
+    final retained = applyHistoryRetention(_history, _historyLimit);
+    if (retained.length == _history.length) return false;
+    _history
+      ..clear()
+      ..addAll(retained);
+    return true;
+  }
+
+  void _clearHistory() {
+    if (_history.isEmpty) return;
+    _history.clear();
+    _publishHistory();
+    _queueHistorySave();
+  }
+
+  void _removeHistoryEntry(String id) {
+    final removed = _history.length;
+    _history.removeWhere((entry) => entry.id == id);
+    if (_history.length == removed) return;
+    _publishHistory();
+    _queueHistorySave();
+  }
+
+  Future<void> _setHistoryEnabled(bool enabled) async {
+    if (_historyEnabled == enabled) return;
+    _historyEnabled = enabled;
+    if (!enabled) {
+      _history.clear();
+      _publishHistory();
+      _queueHistorySave();
+    }
+    await _saveSettings();
+  }
+
+  Future<void> _setHistoryLimitFromText(String value) async {
+    final trimmed = value.trim();
+    int? limit;
+    if (trimmed.isNotEmpty) {
+      final parsed = int.tryParse(trimmed);
+      if (parsed == null || parsed < 1) {
+        _showMessage(
+          'Enter a whole number of transfers to keep, or leave it empty.',
+        );
+        _historyLimitController.text = _historyLimit?.toString() ?? '';
+        return;
+      }
+      limit = parsed.clamp(1, maxHistoryEntries);
+    }
+    _historyLimitController.text = limit?.toString() ?? '';
+    if (_historyLimit == limit) return;
+    _historyLimit = limit;
+    if (_pruneHistory()) {
+      _publishHistory();
+      _queueHistorySave();
+    }
+    await _saveSettings();
+  }
+
+  Future<void> _showHistory() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (context) => TransferHistoryScreen(
+          entries: _historyNotifier,
+          onClear: _clearHistory,
+          onRemoveEntry: _removeHistoryEntry,
+          historyEnabled: _historyEnabled,
+          maxEntries: _historyLimit,
+        ),
+      ),
+    );
   }
 
   Future<void> _toggleServer(bool enabled) async {
@@ -626,6 +771,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
         },
       ),
     );
+    if (mounted) setState(() {});
   }
 
   void _showMessage(String message) {
@@ -652,6 +798,8 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     _accessKeyController.dispose();
     _addressController.dispose();
     _serverLabelController.dispose();
+    _historyLimitController.dispose();
+    _historyNotifier.dispose();
     unawaited(_server.dispose());
     super.dispose();
   }
@@ -744,6 +892,12 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
               ],
             ),
           ),
+          if (_historyEnabled)
+            IconButton(
+              onPressed: _showHistory,
+              tooltip: 'Transfer history',
+              icon: const Icon(Icons.history_rounded),
+            ),
           IconButton(
             onPressed: _showSettings,
             tooltip: 'Settings',
@@ -950,6 +1104,48 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
               value: _isRunning,
               onChanged: _toggleServer,
             ),
+            const Divider(height: 28),
+            SwitchListTile.adaptive(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Save transfer history'),
+              subtitle: const Text('Record files relayed to and from devices.'),
+              value: _historyEnabled,
+              onChanged: (enabled) async {
+                await _setHistoryEnabled(enabled);
+                if (mounted) setState(() {});
+              },
+            ),
+            if (_historyEnabled) ...[
+              const SizedBox(height: 8),
+              TextField(
+                controller: _historyLimitController,
+                keyboardType: TextInputType.number,
+                textInputAction: TextInputAction.done,
+                decoration: const InputDecoration(
+                  labelText: 'Keep latest transfers',
+                  helperText:
+                      'Enter how many transfers to keep, or leave this empty '
+                      'to keep them all.',
+                ),
+                onSubmitted: (value) async {
+                  await _setHistoryLimitFromText(value);
+                  if (mounted) setState(() {});
+                },
+              ),
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton(
+                  onPressed: () async {
+                    await _setHistoryLimitFromText(
+                      _historyLimitController.text,
+                    );
+                    if (mounted) setState(() {});
+                  },
+                  child: const Text('Update limit'),
+                ),
+              ),
+            ],
           ],
         ),
       ),
