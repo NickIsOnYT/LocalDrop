@@ -101,6 +101,7 @@ class _HomeScreenState extends State<HomeScreen>
   int _historyIdCounter = 0;
   bool _multiSelectEnabled = false;
   final Map<String, NearbyDevice> _selectedDevices = <String, NearbyDevice>{};
+  StreamSubscription<List<NearbyDevice>>? _deviceSubscription;
   final Map<String, int> _incomingRequestNotifications = <String, int>{};
   final GlobalKey<_ServerPresetListState> _serverPresetListKey =
       GlobalKey<_ServerPresetListState>();
@@ -144,6 +145,20 @@ class _HomeScreenState extends State<HomeScreen>
     _selectedDevices.clear();
   }
 
+  void _handleDeviceListChanged(List<NearbyDevice> devices) {
+    if (!mounted || _selectedDevices.isEmpty) return;
+    final available = <String>{for (final device in devices) device.id};
+    final missing = _selectedDevices.keys
+        .where((id) => !available.contains(id))
+        .toList(growable: false);
+    if (missing.isEmpty) return;
+    setState(() {
+      for (final id in missing) {
+        _selectedDevices.remove(id);
+      }
+    });
+  }
+
   void _toggleDeviceSelection(NearbyDevice device) {
     setState(() {
       if (!_multiSelectEnabled) {
@@ -178,6 +193,7 @@ class _HomeScreenState extends State<HomeScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _deviceSubscription = _service.devices.listen(_handleDeviceListChanged);
     if (!kIsWeb && Platform.isWindows) {
       tray.trayManager.addListener(this);
       window.windowManager.addListener(this);
@@ -2269,6 +2285,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _deviceSubscription?.cancel();
     if (!kIsWeb && Platform.isWindows) {
       tray.trayManager.removeListener(this);
       window.windowManager.removeListener(this);

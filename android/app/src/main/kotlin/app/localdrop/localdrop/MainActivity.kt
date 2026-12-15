@@ -651,14 +651,7 @@ class MainActivity : FlutterActivity() {
         notificationId: Int = (System.currentTimeMillis() % Int.MAX_VALUE).toInt()
     ) {
         ensureNotificationChannel()
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            action = "$packageName.OPEN_NOTIFICATION"
-            data = Uri.parse("localdrop://notification/$notificationId")
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            if (path != null) putExtra("openPath", path)
-            if (folder != null) putExtra("openFolder", folder)
-            if (fileName != null) putExtra("openFileName", fileName)
-        }
+        val openIntent = notificationIntent(path, folder, fileName, notificationId)
         val openApp = PendingIntent.getActivity(
             this,
             notificationId,
@@ -683,6 +676,51 @@ class MainActivity : FlutterActivity() {
             notificationId,
             notification
         )
+    }
+
+    /**
+     * Tapping a received-file notification opens the file itself. Request and
+     * sent notifications have no path, so they bring LocalDrop to the front.
+     * Launching the viewer directly also keeps the LocalDrop window from
+     * covering the file after the tap.
+     */
+    private fun notificationIntent(
+        path: String?,
+        folder: String?,
+        fileName: String?,
+        notificationId: Int
+    ): Intent {
+        if (path != null) {
+            fileIntent(path, fileName)?.let { intent ->
+                return intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            contentFolderIntent(path, folder)?.let { intent ->
+                return intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        return appLaunchIntent(notificationId)
+    }
+
+    private fun appLaunchIntent(notificationId: Int): Intent {
+        // Reuse the launcher intent so an existing LocalDrop task is brought
+        // back to the front instead of a second activity instance being
+        // created. The fallback keeps older devices working if the launcher
+        // activity cannot be resolved.
+        val launch = packageManager.getLaunchIntentForPackage(packageName)
+        if (launch != null) {
+            launch.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+            )
+            return launch
+        }
+        return Intent(this, MainActivity::class.java).apply {
+            action = "$packageName.OPEN_NOTIFICATION"
+            data = Uri.parse("localdrop://notification/$notificationId")
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
     }
 
     private fun captureNotificationTarget(intent: Intent?) {
