@@ -1,9 +1,0 @@
-changelog v1.3.0:
-- Added a share menu option for Android.
-- Added a transfer history log (Sent & Received) to the client & server. w/ an option to auto-clear entries & disable the feature.
-- Made the snackbar (notification popup) not cover the transfer ui.
-- Added a toggle to send files to multiple devices at once.
-- The transfer notifications no longer appear when the app is open.
-- On Android, the transfer request notification now clears once the transfer succeeds.
-- The transfer request popup now disappears for the receiver when the request times out.
-- The send button now clears if the selected device(s) go offline
