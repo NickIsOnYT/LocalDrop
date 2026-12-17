@@ -69,9 +69,9 @@ try {
     Copy-Item -Path (Join-Path $root 'allow-firewall-server.cmd') `
         -Destination (Join-Path $builds 'server-windows-x64') -Force
 
-    flutter build apk --release --target-platform android-arm,android-arm64 --split-per-abi
+    flutter build apk --release --target-platform android-arm,android-arm64,android-x64 --split-per-abi
     if ($LASTEXITCODE -ne 0) {
-        throw 'Android ARM APK build failed.'
+        throw 'Android APK build failed.'
     }
 
     $apkSource = Join-Path $root 'build\app\outputs\flutter-apk'
@@ -84,6 +84,10 @@ try {
         @{
             Source = Join-Path $apkSource 'app-arm64-v8a-release.apk'
             Name = 'LocalDrop-Android-ARM64.apk'
+        },
+        @{
+            Source = Join-Path $apkSource 'app-x86_64-release.apk'
+            Name = 'LocalDrop-Android-x86_64.apk'
         }
     )
     New-Item -ItemType Directory -Path $androidOutput -Force | Out-Null

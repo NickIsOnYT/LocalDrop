@@ -103,6 +103,7 @@ class _HomeScreenState extends State<HomeScreen>
   final Map<String, NearbyDevice> _selectedDevices = <String, NearbyDevice>{};
   StreamSubscription<List<NearbyDevice>>? _deviceSubscription;
   final Map<String, int> _incomingRequestNotifications = <String, int>{};
+  _PendingFileConflict? _pendingFileConflict;
   final GlobalKey<_ServerPresetListState> _serverPresetListKey =
       GlobalKey<_ServerPresetListState>();
   StreamSubscription<void>? _activationSubscription;
@@ -1171,29 +1172,29 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
 
   @override
   void onWindowFocus() {
-    TransferNotifications.setAppActive(true);
+    _markAppActive(true);
     unawaited(_service.ensureDiscovery());
   }
 
   @override
   void onWindowBlur() {
-    TransferNotifications.setAppActive(false);
+    _markAppActive(false);
   }
 
   @override
   void onWindowMinimize() {
-    TransferNotifications.setAppActive(false);
+    _markAppActive(false);
   }
 
   @override
   void onWindowRestore() {
-    TransferNotifications.setAppActive(true);
+    _markAppActive(true);
     unawaited(_service.ensureDiscovery());
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    TransferNotifications.setAppActive(state == AppLifecycleState.resumed);
+    _markAppActive(state == AppLifecycleState.resumed);
     if (state == AppLifecycleState.resumed) {
       unawaited(_service.ensureDiscovery());
       _pruneHistoryIfNeeded();
@@ -1206,7 +1207,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       // Keep advertising right away so hidden windows do not look offline
       // while the interval beacon catches up.
       _service.refreshPresence();
-      TransferNotifications.setAppActive(false);
+      _markAppActive(false);
       unawaited(window.windowManager.hide());
     } else {
       unawaited(window.windowManager.destroy());
@@ -1241,7 +1242,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     }
     await window.windowManager.show();
     await window.windowManager.focus();
-    TransferNotifications.setAppActive(true);
+    _markAppActive(true);
     unawaited(_service.ensureDiscovery());
   }
 
@@ -1369,76 +1370,205 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     return accepted;
   }
 
+  void _markAppActive(bool active) {
+    TransferNotifications.setAppActive(active);
+    if (active) {
+      _clearPendingFileConflictNotification();
+    } else {
+      _maybeShowConflictNotification();
+    }
+  }
+
+  void _maybeShowConflictNotification() {
+    final pending = _pendingFileConflict;
+    if (pending == null || pending.notificationShown) return;
+    if (TransferNotifications.appActive) return;
+    pending.notificationShown = true;
+    final conflict = pending.conflict;
+    final folder = conflict.folderLabel;
+    final body =
+        '"${conflict.fileName}" already exists'
+        '${folder == null ? '' : ' in $folder'}. '
+        'Choose Overwrite or Rename to finish receiving it.';
+    unawaited(
+      TransferNotifications.showConflict(
+        id: pending.notificationId,
+        title: 'File already exists',
+        body: body,
+        suggestedName: pending.suggestedName,
+        onActivate: () {
+          if (!kIsWeb && Platform.isWindows) unawaited(_showWindow());
+        },
+        onOverwrite: () => _resolvePendingFileConflict(
+          const IncomingFileConflictChoice.overwrite(),
+        ),
+        onRename: () => _resolvePendingFileConflict(
+          IncomingFileConflictChoice.rename(pending.suggestedName),
+        ),
+      ).then((shown) {
+        if (!shown && identical(_pendingFileConflict, pending)) {
+          pending.notificationShown = false;
+        }
+      }),
+    );
+  }
+
+  void _resolvePendingFileConflict(IncomingFileConflictChoice choice) {
+    _pendingFileConflict?.resolve(choice);
+  }
+
+  void _clearPendingFileConflictNotification() {
+    final pending = _pendingFileConflict;
+    if (pending == null || !pending.notificationShown) return;
+    pending.notificationShown = false;
+    unawaited(TransferNotifications.cancelConflict(pending.notificationId));
+  }
+
   Future<IncomingFileConflictChoice> _confirmFileConflict(
     IncomingFileConflict conflict,
   ) async {
     if (!mounted) return const IncomingFileConflictChoice.cancel();
     final controller = TextEditingController(text: conflict.suggestedName);
+    final completer = Completer<IncomingFileConflictChoice>();
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final notificationId = TransferNotifications.newId();
+    var dialogSettled = false;
+    void resolve(IncomingFileConflictChoice choice) {
+      if (!completer.isCompleted) completer.complete(choice);
+      if (!dialogSettled) {
+        dialogSettled = true;
+        try {
+          navigator.pop(choice);
+        } on Object {
+          // The dialog route is already gone.
+        }
+      }
+    }
+
+    final pending = _PendingFileConflict(
+      notificationId: notificationId,
+      conflict: conflict,
+      resolve: resolve,
+    );
+    _pendingFileConflict = pending;
     try {
-      final choice = await showDialog<IncomingFileConflictChoice>(
-        context: context,
-        barrierDismissible: false,
-        builder: (context) => AlertDialog(
-          title: const Text('File already exists'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '"${conflict.fileName}" already exists'
-                '${conflict.folderLabel == null ? '' : ' in ${conflict.folderLabel}'}.',
-              ),
-              if (conflict.senderName != null &&
-                  conflict.senderName!.trim().isNotEmpty) ...[
-                const SizedBox(height: 6),
+      unawaited(
+        showDialog<IncomingFileConflictChoice>(
+          context: context,
+          barrierDismissible: false,
+          builder: (context) => AlertDialog(
+            title: const Text('File already exists'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
                 Text(
-                  'From ${conflict.senderName}',
-                  style: const TextStyle(
-                    color: Color(0xFFADB3B7),
-                    fontSize: 12,
+                  '"${conflict.fileName}" already exists'
+                  '${conflict.folderLabel == null ? '' : ' in ${conflict.folderLabel}'}.',
+                ),
+                if (conflict.senderName != null &&
+                    conflict.senderName!.trim().isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    'From ${conflict.senderName}',
+                    style: const TextStyle(
+                      color: Color(0xFFADB3B7),
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 14),
+                const Text('Rename the incoming file to'),
+                const SizedBox(height: 6),
+                TextField(
+                  controller: controller,
+                  textInputAction: TextInputAction.done,
+                  decoration: const InputDecoration(
+                    helperText: 'Overwrite replaces the existing file instead.',
                   ),
                 ),
               ],
-              const SizedBox(height: 14),
-              const Text('Rename the incoming file to'),
-              const SizedBox(height: 6),
-              TextField(
-                controller: controller,
-                textInputAction: TextInputAction.done,
-                decoration: const InputDecoration(
-                  helperText: 'Overwrite replaces the existing file instead.',
-                ),
+            ),
+            actions: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  Flexible(
+                    child: TextButton(
+                      onPressed: () => Navigator.pop(
+                        context,
+                        const IncomingFileConflictChoice.cancel(),
+                      ),
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                      ),
+                      child: const Text(
+                        'Cancel',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: OutlinedButton(
+                      onPressed: () {
+                        final name = controller.text.trim();
+                        if (name.isEmpty) return;
+                        Navigator.pop(
+                          context,
+                          IncomingFileConflictChoice.rename(name),
+                        );
+                      },
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                      ),
+                      child: const Text(
+                        'Rename',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: FilledButton(
+                      onPressed: () => Navigator.pop(
+                        context,
+                        const IncomingFileConflictChoice.overwrite(),
+                      ),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                      ),
+                      child: const Text(
+                        'Overwrite',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(
-                context,
-                const IncomingFileConflictChoice.cancel(),
-              ),
-              child: const Text('Cancel transfer'),
-            ),
-            OutlinedButton(
-              onPressed: () {
-                final name = controller.text.trim();
-                if (name.isEmpty) return;
-                Navigator.pop(context, IncomingFileConflictChoice.rename(name));
-              },
-              child: const Text('Rename'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(
-                context,
-                const IncomingFileConflictChoice.overwrite(),
-              ),
-              child: const Text('Overwrite'),
-            ),
-          ],
-        ),
+        ).then((choice) {
+          dialogSettled = true;
+          if (!completer.isCompleted) {
+            completer.complete(
+              choice ?? const IncomingFileConflictChoice.cancel(),
+            );
+          }
+        }),
       );
-      return choice ?? const IncomingFileConflictChoice.cancel();
+      // A paused app may stop producing frames, so post the notification now
+      // rather than waiting for a post-frame callback.
+      _maybeShowConflictNotification();
+      return await completer.future;
     } finally {
+      if (identical(_pendingFileConflict, pending)) {
+        _pendingFileConflict = null;
+      }
+      unawaited(TransferNotifications.cancelConflict(notificationId));
       Future<void>.delayed(
         const Duration(milliseconds: 400),
         controller.dispose,
@@ -1596,8 +1726,26 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   Future<Object?> _handlePlatformCall(MethodCall call) async {
     if (call.method == 'sharedFilesAvailable') {
       await _importSharedFiles();
+    } else if (call.method == 'conflictAction') {
+      _handleConflictAction(call.arguments);
     }
     return null;
+  }
+
+  void _handleConflictAction(Object? arguments) {
+    if (arguments is! Map) return;
+    final id = arguments['id'];
+    final action = arguments['action'];
+    final pending = _pendingFileConflict;
+    if (pending == null || id != pending.notificationId) return;
+    switch (action) {
+      case 'overwrite':
+        pending.resolve(const IncomingFileConflictChoice.overwrite());
+      case 'rename':
+        pending.resolve(
+          IncomingFileConflictChoice.rename(pending.suggestedName),
+        );
+    }
   }
 
   Future<void> _prepareSharedFileHandling() async {
@@ -2286,6 +2434,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _deviceSubscription?.cancel();
+    _pendingFileConflict = null;
     if (!kIsWeb && Platform.isWindows) {
       tray.trayManager.removeListener(this);
       window.windowManager.removeListener(this);
@@ -3285,6 +3434,20 @@ String _formatBytes(int bytes) {
 }
 
 enum _SendOutcome { sent, cancelled, conflicted, failed }
+
+class _PendingFileConflict {
+  _PendingFileConflict({
+    required this.notificationId,
+    required this.conflict,
+    required this.resolve,
+  });
+
+  final int notificationId;
+  final IncomingFileConflict conflict;
+  final void Function(IncomingFileConflictChoice choice) resolve;
+  String get suggestedName => conflict.suggestedName;
+  bool notificationShown = false;
+}
 
 class _SendItem {
   _SendItem.file(this.file, {this.temporary = false})

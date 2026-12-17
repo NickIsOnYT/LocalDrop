@@ -41,6 +41,7 @@ class MainActivity : FlutterActivity() {
     private val notificationPermissionRequest = 4402
     private val batteryOptimizationRequest = 4403
     private val notificationChannelId = "localdrop_transfers"
+    private val conflictChannelId = "localdrop_conflicts"
     private val fileExecutor = Executors.newSingleThreadExecutor()
     private var folderPickerResult: MethodChannel.Result? = null
     private var batteryOptimizationResult: MethodChannel.Result? = null
@@ -81,6 +82,7 @@ class MainActivity : FlutterActivity() {
             flutterEngine.dartExecutor.binaryMessenger,
             channelName
         ).also { channel ->
+            conflictActionChannel = channel
             channel.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "setBackgroundEnabled" -> setBackgroundEnabled(
@@ -93,6 +95,7 @@ class MainActivity : FlutterActivity() {
                     "shareReady" -> markShareListenerReady(result)
                     "ensureNotificationPermission" -> ensureNotificationPermission(result)
                     "showNotification" -> showNotification(call, result)
+                    "showConflictNotification" -> showConflictNotification(call, result)
                     "cancelNotification" -> cancelNotification(call, result)
                     "pickSaveDirectory" -> pickSaveDirectory(result)
                     "saveFileToTree" -> saveFileToTree(call, result)
@@ -642,6 +645,110 @@ class MainActivity : FlutterActivity() {
         result.success(null)
     }
 
+    private fun showConflictNotification(
+        call: io.flutter.plugin.common.MethodCall,
+        result: MethodChannel.Result
+    ) {
+        val title = call.argument<String>("title")?.trim().orEmpty()
+            .ifEmpty { "File already exists" }
+        val body = call.argument<String>("body")?.trim().orEmpty()
+        val suggestedName = call.argument<String>("suggestedName")
+        val id = call.argument<Int>("id")
+            ?: (System.currentTimeMillis() % Int.MAX_VALUE).toInt()
+        if (!hasNotificationPermission()) {
+            result.success(false)
+            return
+        }
+        postConflictNotification(title, body, suggestedName, id)
+        result.success(true)
+    }
+
+    private fun postConflictNotification(
+        title: String,
+        body: String,
+        suggestedName: String?,
+        notificationId: Int
+    ) {
+        ensureConflictChannel()
+        val openApp = PendingIntent.getActivity(
+            this,
+            notificationId,
+            appLaunchIntent(notificationId),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val overwrite = conflictActionPendingIntent(
+            notificationId,
+            "overwrite",
+            null
+        )
+        val rename = conflictActionPendingIntent(
+            notificationId,
+            "rename",
+            suggestedName
+        )
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, conflictChannelId)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        val notification = builder
+            .setSmallIcon(R.drawable.ic_stat_localdrop)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(Notification.BigTextStyle().bigText(body))
+            .setAutoCancel(false)
+            .setOngoing(true)
+            .setContentIntent(openApp)
+            .addAction(0, "Overwrite", overwrite)
+            .addAction(0, "Rename", rename)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(
+            notificationId,
+            notification
+        )
+    }
+
+    private fun conflictActionPendingIntent(
+        notificationId: Int,
+        action: String,
+        suggestedName: String?
+    ): PendingIntent {
+        val intent = Intent(this, ConflictActionReceiver::class.java).apply {
+            this.action = "$packageName.CONFLICT_ACTION"
+            putExtra("id", notificationId)
+            putExtra("action", action)
+            if (!suggestedName.isNullOrBlank()) {
+                putExtra("suggestedName", suggestedName)
+            }
+        }
+        val requestCode =
+            notificationId * 10 + if (action == "overwrite") 1 else 2
+        return PendingIntent.getBroadcast(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun ensureConflictChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(NotificationManager::class.java)
+        if (manager.getNotificationChannel(conflictChannelId) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    conflictChannelId,
+                    "File conflicts",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description =
+                        "Lets you overwrite or rename incoming files that already exist"
+                }
+            )
+        }
+    }
+
     private fun postNotification(
         title: String,
         body: String,
@@ -1182,8 +1289,35 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        conflictActionChannel = null
         platformChannel?.setMethodCallHandler(null)
         fileExecutor.shutdown()
         super.onDestroy()
+    }
+
+    companion object {
+        private var conflictActionChannel: MethodChannel? = null
+
+        fun dispatchConflictAction(
+            id: Int,
+            action: String,
+            suggestedName: String?
+        ) {
+            val channel = conflictActionChannel ?: return
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                try {
+                    channel.invokeMethod(
+                        "conflictAction",
+                        mapOf(
+                            "id" to id,
+                            "action" to action,
+                            "suggestedName" to suggestedName
+                        )
+                    )
+                } catch (error: Exception) {
+                    Log.w("LocalDrop", "Could not deliver conflict action", error)
+                }
+            }
+        }
     }
 }

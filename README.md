@@ -58,11 +58,12 @@ requires appropriate DNS, firewall, and router configuration.
 
 ## Supported builds
 
-- Android 7.0 (API 24) and later: `armeabi-v7a` and `arm64-v8a`.
+- Android 7.0 (API 24) and later: `armeabi-v7a`, `arm64-v8a`, and `x86_64`
+  (Chromebooks).
 - Windows x64. Flutter does not provide a Windows x86 (32-bit) desktop target.
 
-Run the build script to compile the Windows x64 app and both Android APKs, then
-copy the distributable files into `builds`:
+Run the build script to compile the Windows x64 app and all three Android APKs,
+then copy the distributable files into `builds`:
 
 ```powershell
 .\build.ps1
