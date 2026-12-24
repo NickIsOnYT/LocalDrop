@@ -198,7 +198,10 @@ Future<void> _revealInExplorer(String path) async {
   try {
     final file = File(path);
     if (await file.exists()) {
-      await Process.start('explorer.exe', ['/select,${file.path}']);
+      // Pass the switch and path as separate arguments so Dart quotes only the
+      // path. Quoting the whole "/select,<path>" argument makes Explorer open
+      // Documents whenever the path contains spaces.
+      await Process.start('explorer.exe', ['/select,', file.path]);
       return;
     }
     final directory = Directory(path);
