@@ -131,7 +131,7 @@ class LocalShareService {
 
   static const int _discoveryPort = 45822;
   static const int _defaultTransferPort = 45821;
-  static const Duration _deviceTimeout = Duration(seconds: 12);
+  static const Duration _deviceTimeout = Duration(seconds: 3);
   static const Duration _approvalTimeout = Duration(minutes: 2);
   static const Duration _probeTimeout = Duration(seconds: 4);
   static const MethodChannel _platformChannel = MethodChannel(
@@ -270,11 +270,11 @@ class LocalShareService {
       _interfaceSignature = await _networkSignature();
       _broadcastAddresses = await _currentBroadcastAddresses();
       _beaconTimer = Timer.periodic(
-        const Duration(seconds: 2),
+        const Duration(seconds: 1),
         (_) => _broadcastPresence(),
       );
       _cleanupTimer = Timer.periodic(
-        const Duration(seconds: 3),
+        const Duration(seconds: 1),
         (_) => _removeStaleDevices(),
       );
       _healthTimer = Timer.periodic(
@@ -1430,6 +1430,12 @@ class LocalShareService {
       }
 
       _lastDatagramAt = DateTime.now();
+      // A device relaunch gets a new id. Drop any older entry from the same
+      // address so the list does not show a stale duplicate alongside it.
+      _knownDevices.removeWhere(
+        (knownId, device) =>
+            knownId != id && device.address == datagram.address.address,
+      );
       _knownDevices[id] = NearbyDevice(
         id: id,
         name: name,

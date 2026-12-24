@@ -14,6 +14,7 @@ import 'package:window_manager/window_manager.dart' as window;
 import 'server_service.dart';
 import 'transfer_history.dart';
 import 'transfer_history_screen.dart';
+import 'windows_powershell.dart';
 
 class ServerScreen extends StatefulWidget {
   const ServerScreen({super.key});
@@ -559,6 +560,7 @@ class _ServerScreenState extends State<ServerScreen>
         // A stale log is harmless; the helper overwrites it.
       }
 
+      final powershell = windowsPowerShellPath();
       String psSingle(String value) => "'${value.replaceAll("'", "''")}'";
       final argumentList = [
         psSingle('-NoProfile'),
@@ -570,11 +572,11 @@ class _ServerScreenState extends State<ServerScreen>
         psSingle('"${Platform.resolvedExecutable}"'),
       ].join(',');
       final command =
-          r'$p = Start-Process -FilePath powershell.exe -Verb RunAs '
+          '\$p = Start-Process -FilePath ${psSingle(powershell)} -Verb RunAs '
           '-Wait -PassThru -ArgumentList @($argumentList); '
           r'exit $p.ExitCode';
 
-      final result = await Process.run('powershell.exe', [
+      final result = await Process.run(powershell, [
         '-NoProfile',
         '-ExecutionPolicy',
         'Bypass',
@@ -629,7 +631,7 @@ $allowed = @($rules | Where-Object {
 if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
 '''
               .replaceFirst('__EXE__', psSingle(Platform.resolvedExecutable));
-      final result = await Process.run('powershell.exe', [
+      final result = await Process.run(windowsPowerShellPath(), [
         '-NoProfile',
         '-NonInteractive',
         '-ExecutionPolicy',
