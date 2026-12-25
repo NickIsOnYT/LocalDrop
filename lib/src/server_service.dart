@@ -29,7 +29,7 @@ class LocalDropServerService {
   static const _clientTimeout = Duration(seconds: 15);
   static const _requestTimeout = Duration(minutes: 2);
   static const _transferTimeout = Duration(hours: 2);
-  static const _maxMetadataBytes = 64 * 1024;
+  static const _maxMetadataBytes = 2 * 1024 * 1024;
   static const _maxTransferBytes = 10 * 1024 * 1024 * 1024;
 
   final Map<String, _ConnectedClient> _clients = {};
@@ -296,6 +296,10 @@ class LocalDropServerService {
             'fileName': item.fileName,
             'relativePath': item.relativePath,
             'originalSize': item.originalSize,
+            'batchId': ?item.batchId,
+            'batchIndex': ?item.batchIndex,
+            'batchTotal': ?item.batchTotal,
+            'batchFiles': ?item.batchFiles,
           },
         )
         .toList();
@@ -321,6 +325,10 @@ class LocalDropServerService {
     final originalSize = body['originalSize'];
     final transferSize = body['transferSize'];
     final compressed = body['compressed'];
+    final rawBatchId = body['batchId'];
+    final rawBatchIndex = body['batchIndex'];
+    final rawBatchTotal = body['batchTotal'];
+    final rawBatchFiles = body['batchFiles'];
     final sender = senderId is String ? _clients[senderId] : null;
     final recipient = recipientId is String ? _clients[recipientId] : null;
     if (sender == null ||
@@ -344,6 +352,75 @@ class LocalDropServerService {
         'The transfer request is invalid or a device is offline.',
       );
       return;
+    }
+
+    String? batchId;
+    int? batchIndex;
+    int? batchTotal;
+    List<String>? batchFiles;
+    final hasBatchMetadata =
+        rawBatchId != null ||
+        rawBatchIndex != null ||
+        rawBatchTotal != null ||
+        rawBatchFiles != null;
+    if (hasBatchMetadata) {
+      if (rawBatchId is! String ||
+          rawBatchId.trim().isEmpty ||
+          rawBatchId.length > 128 ||
+          rawBatchIndex is! int ||
+          rawBatchTotal is! int ||
+          rawBatchIndex < 0 ||
+          rawBatchTotal < 1 ||
+          rawBatchTotal > 100000 ||
+          rawBatchIndex >= rawBatchTotal) {
+        await _writeError(
+          request.response,
+          HttpStatus.badRequest,
+          'The transfer batch metadata is invalid.',
+        );
+        return;
+      }
+      batchId = rawBatchId.trim();
+      batchIndex = rawBatchIndex;
+      batchTotal = rawBatchTotal;
+      if (rawBatchFiles != null) {
+        if (rawBatchFiles is! List ||
+            rawBatchFiles.isEmpty ||
+            rawBatchFiles.length > 100000) {
+          await _writeError(
+            request.response,
+            HttpStatus.badRequest,
+            'The transfer batch file list is invalid.',
+          );
+          return;
+        }
+        final files = <String>[];
+        for (final entry in rawBatchFiles) {
+          if (entry is! String) {
+            await _writeError(
+              request.response,
+              HttpStatus.badRequest,
+              'The transfer batch file list is invalid.',
+            );
+            return;
+          }
+          final cleaned = entry.replaceAll(RegExp(r'[\x00-\x1F]'), ' ').trim();
+          if (cleaned.isEmpty) {
+            await _writeError(
+              request.response,
+              HttpStatus.badRequest,
+              'The transfer batch file list is invalid.',
+            );
+            return;
+          }
+          files.add(
+            cleaned.length > 1024
+                ? '${cleaned.substring(0, 1021)}...'
+                : cleaned,
+          );
+        }
+        batchFiles = files;
+      }
     }
 
     if (relativePath is String &&
@@ -380,6 +457,10 @@ class LocalDropServerService {
       transferSize: transferSize,
       compressed: compressed,
       expiresAt: DateTime.now().add(_requestTimeout),
+      batchId: batchId,
+      batchIndex: batchIndex,
+      batchTotal: batchTotal,
+      batchFiles: batchFiles,
     );
     _requests[item.id] = item;
 
@@ -483,6 +564,9 @@ class LocalDropServerService {
       senderName: item.senderName,
       file: file,
       createdAt: DateTime.now(),
+      batchId: item.batchId,
+      batchIndex: item.batchIndex,
+      batchTotal: item.batchTotal,
     );
     _logTransfer(
       direction: TransferDirection.received,
@@ -514,6 +598,9 @@ class LocalDropServerService {
             'transferSize': item.transferSize,
             'compressed': item.compressed,
             'senderName': item.senderName,
+            'batchId': ?item.batchId,
+            'batchIndex': ?item.batchIndex,
+            'batchTotal': ?item.batchTotal,
           },
         )
         .toList();
@@ -765,6 +852,10 @@ class _PendingRequest {
     required this.transferSize,
     required this.compressed,
     required this.expiresAt,
+    this.batchId,
+    this.batchIndex,
+    this.batchTotal,
+    this.batchFiles,
   });
 
   final String id;
@@ -779,6 +870,10 @@ class _PendingRequest {
   final int transferSize;
   final bool compressed;
   final DateTime expiresAt;
+  final String? batchId;
+  final int? batchIndex;
+  final int? batchTotal;
+  final List<String>? batchFiles;
   final Completer<bool> decision = Completer<bool>();
   bool approved = false;
 }
@@ -796,6 +891,9 @@ class _RelayTransfer {
     required this.senderName,
     required this.file,
     required this.createdAt,
+    this.batchId,
+    this.batchIndex,
+    this.batchTotal,
   });
 
   final String id;
@@ -809,4 +907,7 @@ class _RelayTransfer {
   final String senderName;
   final File file;
   final DateTime createdAt;
+  final String? batchId;
+  final int? batchIndex;
+  final int? batchTotal;
 }

@@ -42,6 +42,9 @@ class MainActivity : FlutterActivity() {
     private val batteryOptimizationRequest = 4403
     private val notificationChannelId = "localdrop_transfers"
     private val conflictChannelId = "localdrop_conflicts"
+    private val sharedFileChunkSize = 100
+    private val reservedClipboardPaths = HashSet<String>()
+    private val clipboardSuffixCounters = HashMap<String, Int>()
     private val fileExecutor = Executors.newSingleThreadExecutor()
     private var folderPickerResult: MethodChannel.Result? = null
     private var batteryOptimizationResult: MethodChannel.Result? = null
@@ -167,12 +170,16 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun getSharedFiles(result: MethodChannel.Result) {
-        val files = pendingSharedFiles.toList()
-        pendingSharedFiles.clear()
-        shareNotificationPending = false
-        if (files.isEmpty()) {
+        if (pendingSharedFiles.isEmpty()) {
+            shareNotificationPending = false
             result.success(null)
             return
+        }
+        val take = minOf(sharedFileChunkSize, pendingSharedFiles.size)
+        val files = pendingSharedFiles.take(take)
+        pendingSharedFiles.subList(0, take).clear()
+        if (pendingSharedFiles.isEmpty()) {
+            shareNotificationPending = false
         }
         result.success(
             mapOf(
@@ -242,7 +249,30 @@ class MainActivity : FlutterActivity() {
                 cacheDir,
                 "localdrop_shared/${System.currentTimeMillis()}"
             )
-            val paths = mutableListOf<String>()
+            reservedClipboardPaths.clear()
+            clipboardSuffixCounters.clear()
+            val pendingPublication = mutableListOf<String>()
+            var lastPublishAt = 0L
+
+            fun publishPending(force: Boolean) {
+                if (pendingPublication.isEmpty()) return
+                val now = System.currentTimeMillis()
+                if (!force &&
+                    lastPublishAt != 0L &&
+                    pendingPublication.size < 20 &&
+                    now - lastPublishAt < 250
+                ) {
+                    return
+                }
+                val batch = pendingPublication.toList()
+                pendingPublication.clear()
+                lastPublishAt = now
+                runOnUiThread {
+                    pendingSharedFiles.addAll(batch)
+                    notifySharedFilesAvailable()
+                }
+            }
+
             try {
                 if (!session.mkdirs() && !session.exists()) {
                     throw IllegalStateException(
@@ -250,7 +280,10 @@ class MainActivity : FlutterActivity() {
                     )
                 }
                 for (uri in uris) {
-                    copyClipboardUri(uri, session)?.let(paths::add)
+                    copyClipboardUri(uri, session)?.let { path ->
+                        pendingPublication.add(path)
+                        publishPending(false)
+                    }
                 }
                 if (!text.isNullOrBlank()) {
                     val target = uniqueClipboardFile(
@@ -258,15 +291,14 @@ class MainActivity : FlutterActivity() {
                         sanitizeClipboardName("Shared text.txt")
                     )
                     target.writeText(text)
-                    paths.add(target.absolutePath)
+                    pendingPublication.add(target.absolutePath)
                 }
             } catch (error: Exception) {
                 Log.w("LocalDrop", "Could not import shared content", error)
-            }
-            if (paths.isEmpty()) return@execute
-            runOnUiThread {
-                pendingSharedFiles.addAll(paths)
-                notifySharedFilesAvailable()
+            } finally {
+                // Publish files in small batches so very large shares show up
+                // as they are imported instead of after every file is copied.
+                publishPending(true)
             }
         }
     }
@@ -364,6 +396,8 @@ class MainActivity : FlutterActivity() {
                         cacheDir,
                         "localdrop_clipboard/${System.currentTimeMillis()}"
                     )
+                    reservedClipboardPaths.clear()
+                    clipboardSuffixCounters.clear()
                     if (!session.mkdirs() && !session.exists()) {
                         throw IllegalStateException(
                             "Could not create a temporary clipboard folder."
@@ -569,12 +603,22 @@ class MainActivity : FlutterActivity() {
         val dot = fileName.lastIndexOf('.')
         val stem = if (dot > 0) fileName.substring(0, dot) else fileName
         val extension = if (dot > 0) fileName.substring(dot) else ""
-        var candidate = File(parent, fileName)
-        var suffix = 1
-        while (candidate.exists()) {
+        val key = "${parent.absolutePath}\u0000$stem\u0000$extension"
+        var suffix = clipboardSuffixCounters[key] ?: 1
+        val base = File(parent, fileName)
+        if (!base.exists() && reservedClipboardPaths.add(base.absolutePath)) {
+            clipboardSuffixCounters[key] = suffix
+            return base
+        }
+        var candidate: File
+        do {
             candidate = File(parent, "$stem ($suffix)$extension")
             suffix += 1
-        }
+        } while (
+            candidate.exists() ||
+            !reservedClipboardPaths.add(candidate.absolutePath)
+        )
+        clipboardSuffixCounters[key] = suffix
         return candidate
     }
 
@@ -686,6 +730,11 @@ class MainActivity : FlutterActivity() {
             "rename",
             suggestedName
         )
+        val cancel = conflictActionPendingIntent(
+            notificationId,
+            "cancel",
+            null
+        )
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, conflictChannelId)
         } else {
@@ -702,6 +751,7 @@ class MainActivity : FlutterActivity() {
             .setContentIntent(openApp)
             .addAction(0, "Overwrite", overwrite)
             .addAction(0, "Rename", rename)
+            .addAction(0, "Cancel", cancel)
             .build()
         getSystemService(NotificationManager::class.java).notify(
             notificationId,
@@ -722,8 +772,11 @@ class MainActivity : FlutterActivity() {
                 putExtra("suggestedName", suggestedName)
             }
         }
-        val requestCode =
-            notificationId * 10 + if (action == "overwrite") 1 else 2
+        val requestCode = notificationId * 10 + when (action) {
+            "overwrite" -> 1
+            "rename" -> 2
+            else -> 3
+        }
         return PendingIntent.getBroadcast(
             this,
             requestCode,
@@ -743,7 +796,7 @@ class MainActivity : FlutterActivity() {
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
                     description =
-                        "Lets you overwrite or rename incoming files that already exist"
+                        "Lets you overwrite, rename, or cancel incoming files that already exist"
                 }
             )
         }

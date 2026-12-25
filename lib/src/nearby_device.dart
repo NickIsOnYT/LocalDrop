@@ -195,6 +195,9 @@ class ServerPreset {
   };
 }
 
+/// The default action to take when a received file already exists.
+enum DuplicateFileDefaultAction { ask, rename, overwrite, cancel }
+
 class IncomingTransfer {
   const IncomingTransfer({
     required this.fileName,
@@ -202,6 +205,10 @@ class IncomingTransfer {
     required this.senderAddress,
     this.senderName,
     this.relativePath,
+    this.batchId,
+    this.batchIndex,
+    this.batchTotal,
+    this.batchFiles,
   });
 
   final String fileName;
@@ -211,6 +218,14 @@ class IncomingTransfer {
 
   /// The sender's relative path, including the shared folder name.
   final String? relativePath;
+
+  /// Identifies a multi-file send from the same sender.
+  final String? batchId;
+  final int? batchIndex;
+  final int? batchTotal;
+
+  /// Display names for every file in the batch, when the sender shared them.
+  final List<String>? batchFiles;
 }
 
 class ReceivedFile {
@@ -222,6 +237,9 @@ class ReceivedFile {
     this.senderAddress,
     this.relativePath,
     this.size = 0,
+    this.batchId,
+    this.batchIndex,
+    this.batchTotal,
   });
 
   final String fileName;
@@ -241,6 +259,11 @@ class ReceivedFile {
 
   /// The original size of the received file in bytes.
   final int size;
+
+  /// Batch metadata for multi-file sends.
+  final String? batchId;
+  final int? batchIndex;
+  final int? batchTotal;
 }
 
 /// What to do when a received file has the same name as an existing file.

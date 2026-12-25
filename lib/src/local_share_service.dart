@@ -108,11 +108,17 @@ class IncomingTransferProgress {
     required this.fileName,
     required this.progress,
     required this.cancellation,
+    this.batchId,
+    this.batchIndex,
+    this.batchTotal,
   });
 
   final String fileName;
   final TransferProgress progress;
   final TransferCancellation cancellation;
+  final String? batchId;
+  final int? batchIndex;
+  final int? batchTotal;
 }
 
 class LocalShareService {
@@ -194,6 +200,8 @@ class LocalShareService {
     required int size,
     String? senderName,
     required bool conflict,
+    String? batchId,
+    int? batchIndex,
   })?
   onIncomingTransferFailed;
   final Future<IncomingFileConflictChoice> Function(
@@ -210,6 +218,7 @@ class LocalShareService {
   final Map<String, NearbyDevice> _knownDevices = {};
   final Map<String, NearbyDevice> _serverDevices = {};
   final Map<String, _PendingUpload> _pendingUploads = {};
+  final Map<String, List<String>> _incomingBatchManifests = {};
   final Set<String> _activeServerRequests = {};
   final Set<String> _activeRelayTransfers = {};
   final Set<String> _completedRelayTransfers = {};
@@ -473,6 +482,44 @@ class LocalShareService {
     }
   }
 
+  /// Shares the file-name manifest for an upcoming multi-file send.
+  ///
+  /// Newer receivers use this to show the full queue and to group their success
+  /// notification. Older receivers answer 404/405, which is harmless.
+  Future<void> announceTransferBatch(
+    NearbyDevice device, {
+    required String batchId,
+    required List<String> files,
+  }) async {
+    if (device.isRelay || files.isEmpty) return;
+    final uri = Uri(
+      scheme: 'http',
+      host: device.address,
+      port: device.port,
+      path: '/api/batch',
+    );
+    try {
+      final body = utf8.encode(
+        jsonEncode({'batchId': batchId, 'total': files.length, 'files': files}),
+      );
+      final request = await _httpClient
+          .postUrl(uri)
+          .timeout(const Duration(seconds: 5));
+      request
+        ..headers.set('X-LocalDrop-Token', device.token)
+        ..headers.contentType = ContentType.json
+        ..contentLength = body.length
+        ..add(body);
+      final response = await request.close().timeout(
+        const Duration(seconds: 5),
+      );
+      await _responseBody(response);
+    } on Object {
+      // Older receivers and abrupt disconnects are handled by the normal
+      // per-file approval/upload flow.
+    }
+  }
+
   Future<void> sendFile(
     File file,
     NearbyDevice device, {
@@ -480,6 +527,10 @@ class LocalShareService {
     bool compress = false,
     TransferCancellation? cancellation,
     void Function(TransferProgress progress)? onProgress,
+    String? batchId,
+    int? batchIndex,
+    int? batchTotal,
+    List<String>? batchFiles,
   }) async {
     final currentDevice = device.serverPresetId == null
         ? device
@@ -547,6 +598,10 @@ class LocalShareService {
         compressed: useCompression,
         cancellation: cancellation,
         onProgress: onProgress,
+        batchId: batchId,
+        batchIndex: batchIndex,
+        batchTotal: batchTotal,
+        batchFiles: batchFiles,
       );
     } catch (error) {
       if (cancellation?.isCancelled ?? false) {
@@ -570,6 +625,10 @@ class LocalShareService {
     required bool compressed,
     required TransferCancellation? cancellation,
     required void Function(TransferProgress progress)? onProgress,
+    String? batchId,
+    int? batchIndex,
+    int? batchTotal,
+    List<String>? batchFiles,
   }) async {
     final fileName = file.uri.pathSegments.last;
     if (device.isRelay) {
@@ -583,6 +642,10 @@ class LocalShareService {
         compressed: compressed,
         cancellation: cancellation,
         onProgress: onProgress,
+        batchId: batchId,
+        batchIndex: batchIndex,
+        batchTotal: batchTotal,
+        batchFiles: batchFiles,
       );
       return;
     }
@@ -609,6 +672,18 @@ class LocalShareService {
         'X-LocalDrop-Relative-Path',
         Uri.encodeComponent(relativePath),
       );
+    }
+    if (batchId != null && batchId.isNotEmpty) {
+      approvalRequest.headers.set(
+        'X-LocalDrop-Batch-Id',
+        Uri.encodeComponent(batchId),
+      );
+      if (batchIndex != null) {
+        approvalRequest.headers.set('X-LocalDrop-Batch-Index', '$batchIndex');
+      }
+      if (batchTotal != null) {
+        approvalRequest.headers.set('X-LocalDrop-Batch-Total', '$batchTotal');
+      }
     }
 
     void abortApproval() => approvalRequest.abort();
@@ -708,6 +783,10 @@ class LocalShareService {
     required bool compressed,
     required TransferCancellation? cancellation,
     required void Function(TransferProgress progress)? onProgress,
+    String? batchId,
+    int? batchIndex,
+    int? batchTotal,
+    List<String>? batchFiles,
   }) async {
     final preset = _serverPreset;
     final recipientId = device.serverDeviceId;
@@ -745,6 +824,11 @@ class LocalShareService {
         'originalSize': originalSize,
         'transferSize': transferSize,
         'compressed': compressed,
+        'batchId': ?batchId,
+        'batchIndex': ?batchIndex,
+        'batchTotal': ?batchTotal,
+        if (batchFiles != null && batchFiles.isNotEmpty)
+          'batchFiles': batchFiles,
       },
     ).timeout(const Duration(hours: 12));
     cancellation?.throwIfCancelled();
@@ -1139,6 +1223,15 @@ class LocalShareService {
             !_activeServerRequests.add(id)) {
           continue;
         }
+        final batch = _parseBatchMetadata(
+          request['batchId'],
+          request['batchIndex'],
+          request['batchTotal'],
+        );
+        final batchFiles = _parseBatchFiles(request['batchFiles']);
+        if (batch != null && batchFiles != null) {
+          _rememberBatchFiles(batch.id, batchFiles);
+        }
         unawaited(
           _respondToServerRequest(
             preset,
@@ -1148,6 +1241,12 @@ class LocalShareService {
             fileName: fileName,
             relativePath: relativePath is String ? relativePath : null,
             size: size,
+            batchId: batch?.id,
+            batchIndex: batch?.index,
+            batchTotal: batch?.total,
+            batchFiles: batch == null
+                ? null
+                : (_incomingBatchManifests[batch.id] ?? batchFiles),
           ),
         );
       }
@@ -1164,6 +1263,10 @@ class LocalShareService {
     required String fileName,
     required String? relativePath,
     required int size,
+    String? batchId,
+    int? batchIndex,
+    int? batchTotal,
+    List<String>? batchFiles,
   }) async {
     try {
       final accepted = await onIncomingTransfer(
@@ -1173,6 +1276,10 @@ class LocalShareService {
           senderAddress: senderName,
           senderName: senderName,
           relativePath: relativePath,
+          batchId: batchId,
+          batchIndex: batchIndex,
+          batchTotal: batchTotal,
+          batchFiles: batchFiles,
         ),
       );
       final response = await _serverRequest(
@@ -1254,6 +1361,15 @@ class LocalShareService {
       if (id is String) _activeRelayTransfers.remove(id);
       return;
     }
+    final batch = _parseBatchMetadata(
+      transfer['batchId'],
+      transfer['batchIndex'],
+      transfer['batchTotal'],
+    );
+    final batchFiles = _parseBatchFiles(transfer['batchFiles']);
+    if (batch != null && batchFiles != null) {
+      _rememberBatchFiles(batch.id, batchFiles);
+    }
 
     final name = relativePath is String && relativePath.isNotEmpty
         ? relativePath
@@ -1265,6 +1381,9 @@ class LocalShareService {
           fileName: name,
           progress: progress,
           cancellation: cancellation,
+          batchId: batch?.id,
+          batchIndex: batch?.index,
+          batchTotal: batch?.total,
         ),
       );
     }
@@ -1305,6 +1424,9 @@ class LocalShareService {
         senderAddress: preset.address,
         cancellation: cancellation,
         onProgress: reportProgress,
+        batchId: batch?.id,
+        batchIndex: batch?.index,
+        batchTotal: batch?.total,
       );
       _completedRelayTransfers.add(id);
       final finish = await _serverRequest(
@@ -1323,6 +1445,8 @@ class LocalShareService {
         size: originalSize,
         senderName: senderName,
         conflict: false,
+        batchId: batch?.id,
+        batchIndex: batch?.index,
       );
       await _finishRelayCancelled(preset, id);
     } on IncomingFileConflictCancelled {
@@ -1332,6 +1456,8 @@ class LocalShareService {
         size: originalSize,
         senderName: senderName,
         conflict: true,
+        batchId: batch?.id,
+        batchIndex: batch?.index,
       );
       await _finishRelayCancelled(preset, id, conflict: true);
     } on Exception catch (error) {
@@ -1695,6 +1821,9 @@ class LocalShareService {
     }
 
     switch (request.uri.path) {
+      case '/api/batch':
+        await _handleBatchManifest(request);
+        return;
       case '/api/request':
         await _handleApprovalRequest(request);
         return;
@@ -1706,6 +1835,37 @@ class LocalShareService {
         await response.close();
         return;
     }
+  }
+
+  Future<void> _handleBatchManifest(HttpRequest request) async {
+    final response = request.response;
+    if (request.contentLength > 2 * 1024 * 1024) {
+      response.statusCode = HttpStatus.requestEntityTooLarge;
+      response.write('The batch manifest is too large.');
+      await response.close();
+      return;
+    }
+    try {
+      final decoded = jsonDecode(await utf8.decoder.bind(request).join());
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('The batch manifest must be an object.');
+      }
+      final batchId = decoded['batchId'];
+      final files = _parseBatchFiles(decoded['files']);
+      if (batchId is! String ||
+          batchId.trim().isEmpty ||
+          batchId.length > 128 ||
+          files == null) {
+        throw const FormatException('The batch manifest is invalid.');
+      }
+      _rememberBatchFiles(batchId.trim(), files);
+      response.statusCode = HttpStatus.ok;
+      response.write('Batch recorded.');
+    } on Object {
+      response.statusCode = HttpStatus.badRequest;
+      response.write('The batch manifest is invalid.');
+    }
+    await response.close();
   }
 
   Future<void> _handleApprovalRequest(HttpRequest request) async {
@@ -1784,6 +1944,13 @@ class LocalShareService {
       }
     }
 
+    final batch = _parseBatchMetadata(
+      _decodeBatchHeader(request.headers.value('X-LocalDrop-Batch-Id')),
+      int.tryParse(request.headers.value('X-LocalDrop-Batch-Index') ?? ''),
+      int.tryParse(request.headers.value('X-LocalDrop-Batch-Total') ?? ''),
+    );
+    final batchFiles = batch == null ? null : _incomingBatchManifests[batch.id];
+
     final transfer = IncomingTransfer(
       fileName: fileName,
       size: size,
@@ -1791,6 +1958,10 @@ class LocalShareService {
           request.connectionInfo?.remoteAddress.address ?? 'Unknown device',
       senderName: senderName,
       relativePath: relativePath,
+      batchId: batch?.id,
+      batchIndex: batch?.index,
+      batchTotal: batch?.total,
+      batchFiles: batchFiles,
     );
     late final bool accepted;
     try {
@@ -1820,6 +1991,9 @@ class LocalShareService {
       senderName: senderName,
       cancellation: TransferCancellation(),
       expiresAt: DateTime.now().add(const Duration(minutes: 10)),
+      batchId: batch?.id,
+      batchIndex: batch?.index,
+      batchTotal: batch?.total,
     );
     response.statusCode = HttpStatus.ok;
     response.write(ticket);
@@ -1856,6 +2030,9 @@ class LocalShareService {
           fileName: upload.relativePath ?? upload.fileName,
           progress: progress,
           cancellation: cancellation,
+          batchId: upload.batchId,
+          batchIndex: upload.batchIndex,
+          batchTotal: upload.batchTotal,
         ),
       );
     }
@@ -1877,6 +2054,9 @@ class LocalShareService {
         senderName: upload.senderName,
         cancellation: cancellation,
         onProgress: reportProgress,
+        batchId: upload.batchId,
+        batchIndex: upload.batchIndex,
+        batchTotal: upload.batchTotal,
       );
       response.statusCode = HttpStatus.ok;
       response.write('File received.');
@@ -1888,6 +2068,8 @@ class LocalShareService {
         size: upload.originalSize,
         senderName: upload.senderName,
         conflict: false,
+        batchId: upload.batchId,
+        batchIndex: upload.batchIndex,
       );
       response.statusCode = HttpStatus.badRequest;
       response.headers.set('X-LocalDrop-Cancelled', 'true');
@@ -1898,6 +2080,8 @@ class LocalShareService {
         size: upload.originalSize,
         senderName: upload.senderName,
         conflict: true,
+        batchId: upload.batchId,
+        batchIndex: upload.batchIndex,
       );
       response.statusCode = HttpStatus.conflict;
       response.headers.set('X-LocalDrop-Cancelled', 'conflict');
@@ -1920,6 +2104,9 @@ class LocalShareService {
     String? senderAddress,
     TransferCancellation? cancellation,
     void Function(TransferProgress progress)? onProgress,
+    String? batchId,
+    int? batchIndex,
+    int? batchTotal,
   }) async {
     var safeName = safeIncomingFileName(fileName);
     var relativeDirectory = '';
@@ -2091,9 +2278,57 @@ class LocalShareService {
         senderAddress: senderAddress,
         relativePath: relativePath,
         size: originalSize,
+        batchId: batchId,
+        batchIndex: batchIndex,
+        batchTotal: batchTotal,
       ),
     );
     return savedPath;
+  }
+
+  ({String id, int index, int total})? _parseBatchMetadata(
+    Object? rawId,
+    Object? rawIndex,
+    Object? rawTotal,
+  ) {
+    if (rawId is! String) return null;
+    final id = rawId.trim();
+    if (id.isEmpty || id.length > 128) return null;
+    if (rawIndex is! int || rawTotal is! int) return null;
+    if (rawIndex < 0 || rawTotal < 1 || rawTotal > 100000) return null;
+    if (rawIndex >= rawTotal) return null;
+    return (id: id, index: rawIndex, total: rawTotal);
+  }
+
+  String? _decodeBatchHeader(String? value) {
+    if (value == null || value.isEmpty) return null;
+    try {
+      return Uri.decodeComponent(value);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  List<String>? _parseBatchFiles(Object? value) {
+    if (value is! List || value.isEmpty || value.length > 100000) return null;
+    final files = <String>[];
+    for (final item in value) {
+      if (item is! String) return null;
+      final cleaned = item.replaceAll(RegExp(r'[\x00-\x1F]'), ' ').trim();
+      if (cleaned.isEmpty) return null;
+      files.add(
+        cleaned.length > 1024 ? '${cleaned.substring(0, 1021)}...' : cleaned,
+      );
+    }
+    return files;
+  }
+
+  void _rememberBatchFiles(String batchId, List<String> files) {
+    _incomingBatchManifests.remove(batchId);
+    _incomingBatchManifests[batchId] = List<String>.unmodifiable(files);
+    while (_incomingBatchManifests.length > 64) {
+      _incomingBatchManifests.remove(_incomingBatchManifests.keys.first);
+    }
   }
 
   Future<({String name, bool overwrite})> _resolveIncomingFileName({
@@ -2265,6 +2500,9 @@ class _PendingUpload {
     required this.senderName,
     required this.cancellation,
     required this.expiresAt,
+    this.batchId,
+    this.batchIndex,
+    this.batchTotal,
   });
 
   final String fileName;
@@ -2276,6 +2514,9 @@ class _PendingUpload {
   final String? senderName;
   final TransferCancellation cancellation;
   final DateTime expiresAt;
+  final String? batchId;
+  final int? batchIndex;
+  final int? batchTotal;
 }
 
 Future<IncomingFileConflictChoice> _autoRenameConflict(

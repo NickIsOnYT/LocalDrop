@@ -112,9 +112,10 @@ class TransferNotifications {
     }
   }
 
-  /// Shows a notification for a duplicate incoming file with Overwrite and
-  /// Rename actions. Skips it while the app is in front so the conflict dialog
-  /// is the only prompt. Returns whether a notification was posted.
+  /// Shows a notification for a duplicate incoming file with Overwrite,
+  /// Rename and Cancel actions. Skips it while the app is in front so the
+  /// conflict dialog is the only prompt. Returns whether a notification was
+  /// posted.
   static Future<bool> showConflict({
     required int id,
     required String title,
@@ -123,6 +124,7 @@ class TransferNotifications {
     VoidCallback? onActivate,
     VoidCallback? onOverwrite,
     VoidCallback? onRename,
+    VoidCallback? onCancel,
   }) async {
     if (kIsWeb || _appActive) return false;
     try {
@@ -142,6 +144,7 @@ class TransferNotifications {
           actions: [
             LocalNotificationAction(text: 'Overwrite'),
             LocalNotificationAction(text: 'Rename'),
+            LocalNotificationAction(text: 'Cancel'),
           ],
         );
         if (onActivate != null) notification.onClick = onActivate;
@@ -152,6 +155,9 @@ class TransferNotifications {
               return;
             case 1:
               onRename?.call();
+              return;
+            case 2:
+              onCancel?.call();
               return;
           }
         };

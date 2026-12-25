@@ -5,8 +5,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 
-/// Receives the Overwrite/Rename choices from a file-conflict notification and
-/// forwards them to the running Flutter engine without bringing the app forward.
+/// Receives the Overwrite/Rename/Cancel choices from a file-conflict
+/// notification and forwards them to the running Flutter engine without
+/// bringing the app forward.
 class ConflictActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val id = intent.getIntExtra("id", -1)

@@ -81,6 +81,16 @@ class _HomeScreenState extends State<HomeScreen>
   bool _unattendedTransfers = false;
   bool _unattendedFavourites = false;
   bool _compressBeforeSending = false;
+  DuplicateFileDefaultAction _duplicateFileDefaultAction =
+      DuplicateFileDefaultAction.ask;
+  final Map<String, _IncomingBatch> _incomingBatches =
+      <String, _IncomingBatch>{};
+  final ValueNotifier<int> _incomingBatchRevision = ValueNotifier<int>(0);
+  String? _receivingBatchId;
+  final Map<String, int> _sendCompletedFiles = <String, int>{};
+  int _batchIdCounter = 0;
+  bool _importingSharedFiles = false;
+  bool _sharedFilesImportQueued = false;
   final Set<String> _favouriteDeviceKeys = <String>{};
   bool _clipboardPasteInProgress = false;
   bool _runInBackground = false;
@@ -263,6 +273,14 @@ class _HomeScreenState extends State<HomeScreen>
             ..addAll(favouriteDevices.whereType<String>());
         }
         _compressBeforeSending = settings['compressBeforeSending'] == true;
+        final duplicateAction = settings['duplicateFileDefaultAction'];
+        if (duplicateAction is String) {
+          _duplicateFileDefaultAction = DuplicateFileDefaultAction.values
+              .firstWhere(
+                (action) => action.name == duplicateAction,
+                orElse: () => DuplicateFileDefaultAction.ask,
+              );
+        }
         _runInBackground = settings['runInBackground'] == true;
         _startOnStartup = settings['startOnStartup'] == true;
         _startInTray = settings['startInTray'] == true;
@@ -351,6 +369,7 @@ class _HomeScreenState extends State<HomeScreen>
           'unattendedFavourites': _unattendedFavourites,
           'favouriteDevices': _favouriteDeviceKeys.toList()..sort(),
           'compressBeforeSending': _compressBeforeSending,
+          'duplicateFileDefaultAction': _duplicateFileDefaultAction.name,
           'runInBackground': _runInBackground,
           'startOnStartup': _startOnStartup,
           'startInTray': _startInTray,
@@ -564,6 +583,14 @@ class _HomeScreenState extends State<HomeScreen>
 
   Future<void> _setCompression(bool enabled) async {
     setState(() => _compressBeforeSending = enabled);
+    await _saveSettings();
+  }
+
+  Future<void> _setDuplicateFileDefaultAction(
+    DuplicateFileDefaultAction action,
+  ) async {
+    if (_duplicateFileDefaultAction == action) return;
+    setState(() => _duplicateFileDefaultAction = action);
     await _saveSettings();
   }
 
@@ -1288,6 +1315,10 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
 
   Future<bool> _confirmIncomingTransfer(IncomingTransfer transfer) async {
     if (!mounted) return false;
+    if (transfer.batchId != null) {
+      _registerIncomingBatch(transfer);
+      _incomingBatchRevision.value++;
+    }
     if (_unattendedTransfers) return true;
     if (_unattendedFavourites && _isFavouriteSender(transfer)) return true;
 
@@ -1391,7 +1422,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     final body =
         '"${conflict.fileName}" already exists'
         '${folder == null ? '' : ' in $folder'}. '
-        'Choose Overwrite or Rename to finish receiving it.';
+        'Choose Overwrite, Rename, or Cancel.';
     unawaited(
       TransferNotifications.showConflict(
         id: pending.notificationId,
@@ -1406,6 +1437,9 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
         ),
         onRename: () => _resolvePendingFileConflict(
           IncomingFileConflictChoice.rename(pending.suggestedName),
+        ),
+        onCancel: () => _resolvePendingFileConflict(
+          const IncomingFileConflictChoice.cancel(),
         ),
       ).then((shown) {
         if (!shown && identical(_pendingFileConflict, pending)) {
@@ -1430,6 +1464,16 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     IncomingFileConflict conflict,
   ) async {
     if (!mounted) return const IncomingFileConflictChoice.cancel();
+    switch (_duplicateFileDefaultAction) {
+      case DuplicateFileDefaultAction.rename:
+        return IncomingFileConflictChoice.rename(conflict.suggestedName);
+      case DuplicateFileDefaultAction.overwrite:
+        return const IncomingFileConflictChoice.overwrite();
+      case DuplicateFileDefaultAction.cancel:
+        return const IncomingFileConflictChoice.cancel();
+      case DuplicateFileDefaultAction.ask:
+        break;
+    }
     final controller = TextEditingController(text: conflict.suggestedName);
     final completer = Completer<IncomingFileConflictChoice>();
     final navigator = Navigator.of(context, rootNavigator: true);
@@ -1583,12 +1627,107 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     if (id != null) unawaited(TransferNotifications.cancel(id));
   }
 
+  _IncomingBatch _registerIncomingBatch(IncomingTransfer transfer) {
+    final id = transfer.batchId!;
+    final displayName = transfer.relativePath ?? transfer.fileName;
+    final total = transfer.batchTotal ?? 1;
+    final manifest = transfer.batchFiles;
+    var batch = _incomingBatches[id];
+    if (batch == null) {
+      final files = manifest != null && manifest.isNotEmpty
+          ? List<String>.of(manifest)
+          : List<String>.filled(total, '');
+      if (files.length < total) {
+        files.addAll(List<String>.filled(total - files.length, ''));
+      }
+      batch = _IncomingBatch(
+        id: id,
+        senderName: transfer.senderName,
+        total: max(total, files.length),
+        files: files,
+      );
+      _incomingBatches[id] = batch;
+      _pruneIncomingBatches();
+    } else {
+      batch.senderName ??= transfer.senderName;
+      if (manifest != null &&
+          (manifest.length >= batch.total ||
+              batch.files.every((name) => name.isEmpty))) {
+        batch.files = List<String>.of(manifest);
+        batch.total = max(batch.total, batch.files.length);
+      }
+    }
+    final index = transfer.batchIndex;
+    if (index != null &&
+        index >= 0 &&
+        index < batch.files.length &&
+        batch.files[index].isEmpty) {
+      batch.files[index] = displayName;
+    }
+    return batch;
+  }
+
+  void _pruneIncomingBatches() {
+    while (_incomingBatches.length > 32) {
+      _incomingBatches.remove(_incomingBatches.keys.first);
+    }
+  }
+
+  int? _nextPendingIncomingIndex(_IncomingBatch batch) {
+    for (var index = 0; index < batch.total; index++) {
+      if (!batch.completed.contains(index) && !batch.failed.contains(index)) {
+        return index;
+      }
+    }
+    return null;
+  }
+
   void _handleIncomingProgress(IncomingTransferProgress update) {
     if (!mounted) return;
+    final batchId = update.batchId;
+    if (batchId != null) {
+      var batch = _incomingBatches[batchId];
+      if (batch == null) {
+        final total = update.batchTotal ?? 1;
+        final files = List<String>.filled(total, '');
+        final index = update.batchIndex;
+        if (index != null && index >= 0 && index < files.length) {
+          files[index] = update.fileName;
+        }
+        batch = _IncomingBatch(
+          id: batchId,
+          senderName: null,
+          total: total,
+          files: files,
+        );
+        _incomingBatches[batchId] = batch;
+        _pruneIncomingBatches();
+      } else {
+        if (update.batchTotal != null && update.batchTotal! > batch.total) {
+          batch.total = update.batchTotal!;
+          if (batch.files.length < batch.total) {
+            batch.files.addAll(
+              List<String>.filled(batch.total - batch.files.length, ''),
+            );
+          }
+        }
+        final index = update.batchIndex;
+        if (index != null &&
+            index >= 0 &&
+            index < batch.files.length &&
+            batch.files[index].isEmpty) {
+          batch.files[index] = update.fileName;
+        }
+      }
+      batch.activeIndex = update.batchIndex;
+      batch.activeProgress = update.progress;
+      _incomingBatchRevision.value++;
+    }
     setState(() {
       _receivingFile = update.fileName;
       _receiveProgress = update.progress;
       _receiveCancellation = update.cancellation;
+      _receivingBatchId = batchId;
     });
   }
 
@@ -1599,7 +1738,31 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       _receivingFile = null;
       _receiveProgress = null;
       _receiveCancellation = null;
+      _receivingBatchId = null;
     });
+  }
+
+  void _maybeNotifyIncomingBatch(_IncomingBatch batch, ReceivedFile? file) {
+    if (batch.notificationShown || batch.total <= 1) return;
+    final attempted = batch.completed.length + batch.failed.length;
+    if (attempted < batch.total) return;
+    batch.notificationShown = true;
+    final sender = batch.senderName?.trim();
+    final from = sender == null || sender.isEmpty ? '' : ' from $sender';
+    final received = batch.completed.length;
+    final body = batch.failed.isEmpty && received >= batch.total
+        ? '${batch.total} files$from were saved.'
+        : '$received of ${batch.total} files$from were saved; '
+              '${batch.total - received} skipped.';
+    unawaited(
+      TransferNotifications.show(
+        title: 'Files received',
+        body: body,
+        path: file?.path,
+        folder: file?.folder,
+        fileName: file?.fileName,
+      ),
+    );
   }
 
   void _handleIncomingTransferFailed(
@@ -1607,7 +1770,25 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     required int size,
     String? senderName,
     required bool conflict,
+    String? batchId,
+    int? batchIndex,
   }) {
+    if (batchId != null) {
+      final batch = _incomingBatches[batchId];
+      if (batch != null) {
+        batch.senderName ??= senderName;
+        final index = batchIndex ?? _nextPendingIncomingIndex(batch);
+        if (index != null && !batch.completed.contains(index)) {
+          batch.failed.add(index);
+        }
+        if (batch.activeIndex == index) {
+          batch.activeIndex = null;
+          batch.activeProgress = null;
+        }
+        _incomingBatchRevision.value++;
+        _maybeNotifyIncomingBatch(batch, null);
+      }
+    }
     final name = senderName?.trim();
     _addHistoryEntry(
       direction: TransferDirection.received,
@@ -1627,6 +1808,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       _receivingFile = null;
       _receiveProgress = null;
       _receiveCancellation = null;
+      _receivingBatchId = null;
     });
     cancellation.cancel();
     _showMessage('Incoming transfer cancelled.');
@@ -1646,11 +1828,56 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
 
   void _showReceivedMessage(ReceivedFile file) {
     _clearIncomingRequestNotification(file.relativePath ?? file.fileName);
+    final batchId = file.batchId;
+    _IncomingBatch? batch;
+    if (batchId != null) {
+      batch = _incomingBatches[batchId];
+      if (batch == null) {
+        final total = file.batchTotal ?? 1;
+        batch = _IncomingBatch(
+          id: batchId,
+          senderName: file.senderName,
+          total: total,
+          files: List<String>.filled(total, ''),
+        );
+        _incomingBatches[batchId] = batch;
+        _pruneIncomingBatches();
+      } else {
+        batch.senderName ??= file.senderName;
+        if (file.batchTotal != null && file.batchTotal! > batch.total) {
+          batch.total = file.batchTotal!;
+          if (batch.files.length < batch.total) {
+            batch.files.addAll(
+              List<String>.filled(batch.total - batch.files.length, ''),
+            );
+          }
+        }
+      }
+      final index =
+          file.batchIndex != null &&
+              file.batchIndex! >= 0 &&
+              file.batchIndex! < batch.total
+          ? file.batchIndex!
+          : _nextPendingIncomingIndex(batch);
+      if (index != null) {
+        batch.completed.add(index);
+        batch.received[index] = file;
+        if (index < batch.files.length && batch.files[index].isEmpty) {
+          batch.files[index] = file.relativePath ?? file.fileName;
+        }
+        if (batch.activeIndex == index) {
+          batch.activeIndex = null;
+          batch.activeProgress = null;
+        }
+      }
+      _incomingBatchRevision.value++;
+    }
     if (mounted) {
       setState(() {
         _receivingFile = null;
         _receiveProgress = null;
         _receiveCancellation = null;
+        _receivingBatchId = null;
       });
     }
     final senderName = file.senderName?.trim();
@@ -1662,18 +1889,183 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
           : senderName,
       size: file.size,
     );
-    unawaited(
-      TransferNotifications.show(
-        title: 'File received',
-        body: '${file.fileName} was saved.',
-        path: file.path,
-        folder: file.folder,
-        fileName: file.fileName,
+    final activeBatch = batch;
+    if (activeBatch != null && activeBatch.total > 1) {
+      _maybeNotifyIncomingBatch(activeBatch, file);
+    } else {
+      unawaited(
+        TransferNotifications.show(
+          title: 'File received',
+          body: '${file.fileName} was saved.',
+          path: file.path,
+          folder: file.folder,
+          fileName: file.fileName,
+        ),
+      );
+    }
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    if (batchId != null) messenger.clearSnackBars();
+    messenger.showSnackBar(
+      SnackBar(content: Text('Received ${file.fileName}')),
+    );
+  }
+
+  Future<void> _showIncomingBatchDialog(String batchId) {
+    return showDialog<void>(
+      context: context,
+      builder: (dialogContext) => ValueListenableBuilder<int>(
+        valueListenable: _incomingBatchRevision,
+        builder: (context, _, _) {
+          final batch = _incomingBatches[batchId];
+          if (batch == null) {
+            return AlertDialog(
+              title: const Text('Files'),
+              content: const Text('This transfer is no longer active.'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Close'),
+                ),
+              ],
+            );
+          }
+          final count = max(batch.total, batch.files.length);
+          final sender = batch.senderName?.trim();
+          final summary = StringBuffer(
+            '${batch.completed.length} of ${batch.total} received',
+          );
+          if (sender != null && sender.isNotEmpty) {
+            summary.write(' from $sender');
+          }
+          final listHeight = (count * 60.0).clamp(60.0, 360.0);
+          return AlertDialog(
+            title: Text(
+              batch.isComplete ? 'Files received' : 'Files being received',
+            ),
+            content: SizedBox(
+              width: double.maxFinite,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    summary.toString(),
+                    style: const TextStyle(
+                      color: Color(0xFFADB3B7),
+                      fontSize: 12,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    height: listHeight,
+                    child: ListView.separated(
+                      itemCount: count,
+                      separatorBuilder: (context, index) =>
+                          const Divider(height: 1),
+                      itemBuilder: (context, index) {
+                        final done = batch.completed.contains(index);
+                        final failed = batch.failed.contains(index);
+                        final active =
+                            !done && !failed && batch.activeIndex == index;
+                        final rawName = index < batch.files.length
+                            ? batch.files[index]
+                            : '';
+                        final received = batch.received[index];
+                        final name = rawName.isNotEmpty
+                            ? rawName
+                            : (received?.relativePath ??
+                                  received?.fileName ??
+                                  'File ${index + 1}');
+                        final Widget leading;
+                        if (done) {
+                          leading = const Icon(
+                            Icons.check_circle_rounded,
+                            color: Color(0xFFB7E27A),
+                            size: 20,
+                          );
+                        } else if (failed) {
+                          leading = const Icon(
+                            Icons.error_outline_rounded,
+                            color: Color(0xFFFF8B80),
+                            size: 20,
+                          );
+                        } else if (active) {
+                          leading = const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          );
+                        } else {
+                          leading = const Icon(
+                            Icons.radio_button_unchecked_rounded,
+                            color: Color(0xFFADB3B7),
+                            size: 20,
+                          );
+                        }
+                        final fraction = active
+                            ? batch.activeProgress?.fraction
+                            : null;
+                        final detail = failed
+                            ? 'Not received'
+                            : active
+                            ? (fraction == null
+                                  ? 'Receiving…'
+                                  : 'Receiving… ${(fraction * 100).floor().clamp(0, 99)}%')
+                            : null;
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          child: Row(
+                            children: [
+                              leading,
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      name,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontWeight: active
+                                            ? FontWeight.w600
+                                            : FontWeight.w400,
+                                      ),
+                                    ),
+                                    if (detail != null) ...[
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        detail,
+                                        style: const TextStyle(
+                                          color: Color(0xFFADB3B7),
+                                          fontSize: 11,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Close'),
+              ),
+            ],
+          );
+        },
       ),
     );
-    if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text('Received ${file.fileName}')));
   }
 
   Future<void> _pickFiles() async {
@@ -1747,6 +2139,8 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
         pending.resolve(
           IncomingFileConflictChoice.rename(pending.suggestedName),
         );
+      case 'cancel':
+        pending.resolve(const IncomingFileConflictChoice.cancel());
     }
   }
 
@@ -1763,41 +2157,76 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
 
   Future<void> _importSharedFiles() async {
     if (kIsWeb || !Platform.isAndroid) return;
-    Map<String, Object?>? payload;
-    try {
-      payload = await _platformChannel.invokeMapMethod<String, Object?>(
-        'getSharedFiles',
-      );
-    } on MissingPluginException {
-      return;
-    } on PlatformException catch (error) {
-      if (mounted) _showMessage('Could not add shared files: ${error.message}');
+    if (_importingSharedFiles) {
+      _sharedFilesImportQueued = true;
       return;
     }
-
-    final values = payload?['files'];
-    final paths = values is List
-        ? values
-              .whereType<String>()
-              .where((path) => path.trim().isNotEmpty)
-              .toList(growable: false)
-        : const <String>[];
-    if (paths.isEmpty || !mounted) return;
-
+    _importingSharedFiles = true;
+    var sawPaths = false;
     var available = false;
+    try {
+      while (true) {
+        if (!mounted) return;
+        Map<String, Object?>? payload;
+        try {
+          payload = await _platformChannel.invokeMapMethod<String, Object?>(
+            'getSharedFiles',
+          );
+        } on MissingPluginException {
+          return;
+        } on PlatformException catch (error) {
+          if (mounted) {
+            _showMessage('Could not add shared files: ${error.message}');
+          }
+          return;
+        }
+        final values = payload?['files'];
+        final paths = values is List
+            ? values
+                  .whereType<String>()
+                  .where((path) => path.trim().isNotEmpty)
+                  .toList(growable: false)
+            : const <String>[];
+        if (paths.isEmpty) break;
+        sawPaths = true;
+        final temporary = payload?['temporary'] != false;
+        final batch = await _classifySharedPaths(paths);
+        if (!mounted) return;
+        if (batch.files.isNotEmpty) {
+          available = true;
+          _addFiles(batch.files, temporary: temporary);
+        }
+        for (final folder in batch.folders) {
+          available = true;
+          await _addFolder(folder, temporary: temporary);
+        }
+      }
+    } finally {
+      _importingSharedFiles = false;
+    }
+    if (_sharedFilesImportQueued) {
+      _sharedFilesImportQueued = false;
+      unawaited(_importSharedFiles());
+    }
+    if (sawPaths && !available && mounted) {
+      _showMessage('The shared items are no longer available.');
+    }
+  }
+
+  Future<({List<File> files, List<Directory> folders})> _classifySharedPaths(
+    List<String> paths,
+  ) async {
+    final files = <File>[];
+    final folders = <Directory>[];
     for (final path in paths) {
       final type = await FileSystemEntity.type(path);
       if (type == FileSystemEntityType.directory) {
-        available = true;
-        await _addFolder(Directory(path), temporary: true);
+        folders.add(Directory(path));
       } else if (type == FileSystemEntityType.file) {
-        available = true;
-        _addFiles([File(path)], temporary: true);
+        files.add(File(path));
       }
     }
-    if (!available && mounted) {
-      _showMessage('The shared items are no longer available.');
-    }
+    return (files: files, folders: folders);
   }
 
   void _addFiles(Iterable<File> files, {bool temporary = false}) {
@@ -1904,7 +2333,10 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
 
   void _clearPendingItems() {
     final removed = List<_SendItem>.of(_pendingItems);
-    setState(_pendingItems.clear);
+    setState(() {
+      _pendingItems.clear();
+      _sendCompletedFiles.clear();
+    });
     for (final item in removed) {
       unawaited(_deleteTemporaryItem(item));
     }
@@ -1912,7 +2344,10 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
 
   void _removePendingItem(int index) {
     final item = _pendingItems[index];
-    setState(() => _pendingItems.removeAt(index));
+    setState(() {
+      _pendingItems.removeAt(index);
+      _sendCompletedFiles.remove(item.path);
+    });
     unawaited(_deleteTemporaryItem(item));
   }
 
@@ -1966,13 +2401,35 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       }
     }
 
+    final batchId = outgoing.length > 1 ? _newBatchId() : null;
+    final batchFiles = outgoing
+        .map((entry) => entry.relativePath ?? entry.name)
+        .toList(growable: false);
+    final deliveredRecipients = List<int>.filled(outgoing.length, 0);
+    if (mounted) {
+      setState(_sendCompletedFiles.clear);
+    }
+
     for (final recipient in recipients) {
-      for (final entry in outgoing) {
+      if (batchId != null) {
+        await _service.announceTransferBatch(
+          recipient,
+          batchId: batchId,
+          files: batchFiles,
+        );
+        if (!mounted) return;
+      }
+      for (var index = 0; index < outgoing.length; index++) {
+        final entry = outgoing[index];
         if (!mounted) return;
         final outcome = await _sendOneFile(
           entry.file,
           recipient,
           relativePath: entry.relativePath,
+          batchId: batchId,
+          batchIndex: batchId == null ? null : index,
+          batchTotal: batchId == null ? null : outgoing.length,
+          batchFiles: batchFiles,
         );
         if (outcome != _SendOutcome.sent) {
           await _logUnfinishedSend(outcome, entry, recipient);
@@ -1985,12 +2442,21 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
           peerName: recipient.name,
           size: await _historyFileSize(entry.file),
         );
+        deliveredRecipients[index]++;
+        if (deliveredRecipients[index] >= recipients.length && mounted) {
+          final itemPath = entry.item.path;
+          setState(() {
+            _sendCompletedFiles[itemPath] =
+                (_sendCompletedFiles[itemPath] ?? 0) + 1;
+          });
+        }
       }
     }
 
     if (!mounted) return;
     setState(() {
       _pendingItems.removeWhere(items.contains);
+      _sendCompletedFiles.clear();
     });
     for (final item in items) {
       unawaited(_deleteTemporaryItem(item));
@@ -2016,10 +2482,19 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     );
   }
 
+  String _newBatchId() {
+    final counter = (_batchIdCounter++).toRadixString(36);
+    return '${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}-$counter';
+  }
+
   Future<_SendOutcome> _sendOneFile(
     File file,
     NearbyDevice recipient, {
     String? relativePath,
+    String? batchId,
+    int? batchIndex,
+    int? batchTotal,
+    List<String>? batchFiles,
   }) async {
     final fileName = file.uri.pathSegments.last;
     final cancellation = TransferCancellation();
@@ -2041,6 +2516,10 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
           if (!mounted) return;
           setState(() => _transferProgress = progress);
         },
+        batchId: batchId,
+        batchIndex: batchIndex,
+        batchTotal: batchTotal,
+        batchFiles: batchFiles,
       );
       return _SendOutcome.sent;
     } on TransferCancelledException {
@@ -2317,6 +2796,50 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
                         setDialogState(() {});
                       },
                     ),
+                    const SizedBox(height: 14),
+                    const Text('When a received file already exists'),
+                    const SizedBox(height: 2),
+                    RadioGroup<DuplicateFileDefaultAction>(
+                      groupValue: _duplicateFileDefaultAction,
+                      onChanged: (action) async {
+                        if (action == null) return;
+                        await _setDuplicateFileDefaultAction(action);
+                        if (context.mounted) setDialogState(() {});
+                      },
+                      child: const Column(
+                        children: [
+                          RadioListTile<DuplicateFileDefaultAction>(
+                            contentPadding: EdgeInsets.zero,
+                            dense: true,
+                            title: Text('Ask each time'),
+                            value: DuplicateFileDefaultAction.ask,
+                          ),
+                          RadioListTile<DuplicateFileDefaultAction>(
+                            contentPadding: EdgeInsets.zero,
+                            dense: true,
+                            title: Text('Rename automatically'),
+                            subtitle: Text('Keep both files.'),
+                            value: DuplicateFileDefaultAction.rename,
+                          ),
+                          RadioListTile<DuplicateFileDefaultAction>(
+                            contentPadding: EdgeInsets.zero,
+                            dense: true,
+                            title: Text('Overwrite automatically'),
+                            subtitle: Text('Replace the existing file.'),
+                            value: DuplicateFileDefaultAction.overwrite,
+                          ),
+                          RadioListTile<DuplicateFileDefaultAction>(
+                            contentPadding: EdgeInsets.zero,
+                            dense: true,
+                            title: Text('Cancel automatically'),
+                            subtitle: Text(
+                              'Do not receive files that already exist.',
+                            ),
+                            value: DuplicateFileDefaultAction.cancel,
+                          ),
+                        ],
+                      ),
+                    ),
                     const Divider(height: 28),
                     SwitchListTile.adaptive(
                       contentPadding: EdgeInsets.zero,
@@ -2437,6 +2960,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     WidgetsBinding.instance.removeObserver(this);
     _deviceSubscription?.cancel();
     _pendingFileConflict = null;
+    _incomingBatchRevision.dispose();
     if (!kIsWeb && Platform.isWindows) {
       tray.trayManager.removeListener(this);
       window.windowManager.removeListener(this);
@@ -2553,12 +3077,24 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   Widget _buildTransferDock() {
     final cards = <Widget>[];
     if (_receivingFile != null) {
+      final batch = _receivingBatchId == null
+          ? null
+          : _incomingBatches[_receivingBatchId];
+      VoidCallback? onShowFiles;
+      String? filesLabel;
+      if (batch != null && batch.total > 1) {
+        final batchId = batch.id;
+        onShowFiles = () => unawaited(_showIncomingBatchDialog(batchId));
+        filesLabel = 'Files (${batch.completed.length}/${batch.total})';
+      }
       cards.add(
         _TransferProgressCard(
           fileName: _receivingFile!,
           progress: _receiveProgress,
           receiving: true,
           onCancel: _cancelReceive,
+          onShowFiles: onShowFiles,
+          filesLabel: filesLabel,
         ),
       );
     }
@@ -2710,38 +3246,6 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
         _SectionHeading(title: 'Send files or clipboard'),
         const SizedBox(height: 14),
         _buildDropArea(),
-        if (_pendingItems.isNotEmpty) ...[
-          const SizedBox(height: 16),
-          Row(
-            children: [
-              Text(
-                'Ready to send',
-                style: Theme.of(context).textTheme.titleSmall,
-              ),
-              const Spacer(),
-              TextButton(
-                onPressed: _sendingFile == null ? _clearPendingItems : null,
-                child: const Text('Clear'),
-              ),
-            ],
-          ),
-          Card(
-            child: Column(
-              children: [
-                for (var index = 0; index < _pendingItems.length; index++) ...[
-                  _PendingItemRow(
-                    item: _pendingItems[index],
-                    onRemove: _sendingFile == null
-                        ? () => _removePendingItem(index)
-                        : null,
-                  ),
-                  if (index != _pendingItems.length - 1)
-                    const Divider(height: 1, indent: 16, endIndent: 16),
-                ],
-              ],
-            ),
-          ),
-        ],
         const SizedBox(height: 16),
         SizedBox(
           height: 50,
@@ -2770,6 +3274,45 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
             ),
           ),
         ),
+        if (_pendingItems.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              Text(
+                'Queued files',
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+              const Spacer(),
+              TextButton(
+                onPressed: _sendingFile == null ? _clearPendingItems : null,
+                child: const Text('Clear'),
+              ),
+            ],
+          ),
+          Card(
+            clipBehavior: Clip.antiAlias,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 360),
+              child: ListView.separated(
+                shrinkWrap: true,
+                padding: EdgeInsets.zero,
+                itemCount: _pendingItems.length,
+                separatorBuilder: (context, index) =>
+                    const Divider(height: 1, indent: 16, endIndent: 16),
+                itemBuilder: (context, index) {
+                  final item = _pendingItems[index];
+                  return _PendingItemRow(
+                    item: item,
+                    completedCount: _sendCompletedFiles[item.path] ?? 0,
+                    onRemove: _sendingFile == null
+                        ? () => _removePendingItem(index)
+                        : null,
+                  );
+                },
+              ),
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -3025,12 +3568,16 @@ class _TransferProgressCard extends StatelessWidget {
     required this.progress,
     this.receiving = false,
     this.onCancel,
+    this.onShowFiles,
+    this.filesLabel,
   });
 
   final String fileName;
   final TransferProgress? progress;
   final bool receiving;
   final VoidCallback? onCancel;
+  final VoidCallback? onShowFiles;
+  final String? filesLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -3094,6 +3641,21 @@ class _TransferProgressCard extends StatelessWidget {
                   ],
                 ),
               ),
+              if (onShowFiles != null)
+                TextButton.icon(
+                  onPressed: onShowFiles,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    foregroundColor: const Color(0xFFB7E27A),
+                  ),
+                  icon: const Icon(Icons.list_alt_rounded, size: 18),
+                  label: Text(
+                    filesLabel ?? 'Files',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
               if (onCancel != null)
                 TextButton(
                   onPressed: onCancel,
@@ -3149,13 +3711,19 @@ class _TransferProgressBar extends StatelessWidget {
 }
 
 class _PendingItemRow extends StatelessWidget {
-  const _PendingItemRow({required this.item, required this.onRemove});
+  const _PendingItemRow({
+    required this.item,
+    required this.onRemove,
+    this.completedCount = 0,
+  });
 
   final _SendItem item;
   final VoidCallback? onRemove;
+  final int completedCount;
 
   @override
   Widget build(BuildContext context) {
+    final completed = completedCount >= item.fileCount && item.fileCount > 0;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
       child: Row(
@@ -3176,8 +3744,10 @@ class _PendingItemRow extends StatelessWidget {
                 const SizedBox(height: 3),
                 if (item.isFolder)
                   Text(
-                    '${item.fileCount} '
-                    '${item.fileCount == 1 ? 'file' : 'files'}',
+                    completedCount > 0 && !completed
+                        ? '$completedCount of ${item.fileCount} sent'
+                        : '${item.fileCount} '
+                              '${item.fileCount == 1 ? 'file' : 'files'}',
                     style: const TextStyle(
                       color: Color(0xFFADB3B7),
                       fontSize: 12,
@@ -3185,7 +3755,7 @@ class _PendingItemRow extends StatelessWidget {
                   )
                 else
                   FutureBuilder<int>(
-                    future: item.file!.length(),
+                    future: item.fileSizeFuture,
                     builder: (context, snapshot) => Text(
                       snapshot.hasData ? _formatBytes(snapshot.data!) : ' ',
                       style: const TextStyle(
@@ -3197,11 +3767,21 @@ class _PendingItemRow extends StatelessWidget {
               ],
             ),
           ),
-          IconButton(
-            onPressed: onRemove,
-            tooltip: item.isFolder ? 'Remove folder' : 'Remove file',
-            icon: const Icon(Icons.close, size: 18),
-          ),
+          if (completed)
+            const Padding(
+              padding: EdgeInsets.only(right: 4),
+              child: Icon(
+                Icons.check_circle_rounded,
+                color: Color(0xFFB7E27A),
+                size: 20,
+              ),
+            ),
+          if (!completed || onRemove != null)
+            IconButton(
+              onPressed: onRemove,
+              tooltip: item.isFolder ? 'Remove folder' : 'Remove file',
+              icon: const Icon(Icons.close, size: 18),
+            ),
         ],
       ),
     );
@@ -3437,6 +4017,28 @@ String _formatBytes(int bytes) {
 
 enum _SendOutcome { sent, cancelled, conflicted, failed }
 
+class _IncomingBatch {
+  _IncomingBatch({
+    required this.id,
+    required this.total,
+    required this.files,
+    this.senderName,
+  });
+
+  final String id;
+  String? senderName;
+  int total;
+  List<String> files;
+  final Set<int> completed = <int>{};
+  final Set<int> failed = <int>{};
+  final Map<int, ReceivedFile> received = <int, ReceivedFile>{};
+  int? activeIndex;
+  TransferProgress? activeProgress;
+  bool notificationShown = false;
+
+  bool get isComplete => completed.length + failed.length >= total;
+}
+
 class _PendingFileConflict {
   _PendingFileConflict({
     required this.notificationId,
@@ -3474,6 +4076,8 @@ class _SendItem {
   String get name => _baseName((file ?? folder)!.absolute.path);
 
   int get fileCount => folderFiles?.length ?? (file == null ? 0 : 1);
+
+  late final Future<int> fileSizeFuture = file!.length();
 }
 
 /// The server preset picker shown in Settings. Preset statuses are only
