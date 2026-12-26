@@ -5,6 +5,7 @@
 //
 // The source lists mirror core/src/CMakeLists.txt; keep the two in step.
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:code_assets/code_assets.dart';
@@ -159,37 +160,51 @@ void main(List<String> args) async {
       output.dependencies.add(exportMap);
     }
 
-    final builder = CBuilder.library(
-      name: 'cnativeapi',
-      assetName: 'cnativeapi.dart',
-      sources: sources,
-      includes: [src.toFilePath(), shim.toFilePath()],
-      frameworks: frameworks,
-      libraries: libraries,
-      libraryDirectories: libraryDirectories,
-      flags: flags,
-      defines: defines,
-      language: Language.cpp,
-      // Under C++17, C++/WinRT's winrt/base.h includes <experimental/coroutine>,
-      // which MSVC 14.52+ (VS 18) rejects with STL1011; C++20 selects standard
-      // <coroutine>.
-      std: winui3 ? 'c++20' : 'c++17',
-      // MSVC's /Os is only a size preference, unlike Clang/GCC's -Os. Keep
-      // the existing /O2 optimization on Windows.
-      optimizationLevel: targetOS == OS.windows
-          ? OptimizationLevel.o3
-          : OptimizationLevel.oS,
-      // Native assets package this one library; no Gradle CMake target supplies
-      // libc++_shared.so. Keep the NDK runtime inside our Android library.
-      cppLinkStdLib: targetOS == OS.android ? 'c++_static' : null,
-    );
-    await builder.run(
-      input: input,
-      output: output,
-      logger: Logger('')
-        ..level = Level.ALL
-        ..onRecord.listen((record) => print(record.message)),
-    );
+    final includePaths = [src.toFilePath(), shim.toFilePath()];
+    if (_useParallelAndroidBuild(input, targetOS)) {
+      await _buildAndroidParallel(
+        input: input,
+        output: output,
+        sources: sources,
+        includePaths: includePaths,
+        flags: flags,
+        defines: defines,
+        libraries: libraries,
+      );
+    } else {
+      final builder = CBuilder.library(
+        name: 'cnativeapi',
+        assetName: 'cnativeapi.dart',
+        sources: sources,
+        includes: includePaths,
+        frameworks: frameworks,
+        libraries: libraries,
+        libraryDirectories: libraryDirectories,
+        flags: flags,
+        defines: defines,
+        language: Language.cpp,
+        // Under C++17, C++/WinRT's winrt/base.h includes
+        // <experimental/coroutine>, which MSVC 14.52+ (VS 18) rejects with
+        // STL1011; C++20 selects standard <coroutine>.
+        std: winui3 ? 'c++20' : 'c++17',
+        // MSVC's /Os is only a size preference, unlike Clang/GCC's -Os. Keep
+        // the existing /O2 optimization on Windows.
+        optimizationLevel: targetOS == OS.windows
+            ? OptimizationLevel.o3
+            : OptimizationLevel.oS,
+        // Native assets package this one library; no Gradle CMake target
+        // supplies libc++_shared.so. Keep the NDK runtime inside our Android
+        // library.
+        cppLinkStdLib: targetOS == OS.android ? 'c++_static' : null,
+      );
+      await builder.run(
+        input: input,
+        output: output,
+        logger: Logger('')
+          ..level = Level.ALL
+          ..onRecord.listen((record) => print(record.message)),
+      );
+    }
 
     if (winui3Paths != null &&
         input.config.code.linkModePreference != LinkModePreference.static) {
@@ -208,6 +223,217 @@ void main(List<String> args) async {
     }
   });
 }
+
+/// Whether to use the parallel Android dynamic-library build path.
+bool _useParallelAndroidBuild(BuildInput input, OS targetOS) {
+  if (targetOS != OS.android) {
+    return false;
+  }
+  final code = input.config.code;
+  if (code.cCompiler == null || code.sanitizer != null) {
+    return false;
+  }
+  final preference = code.linkModePreference;
+  if (preference != LinkModePreference.dynamic &&
+      preference != LinkModePreference.preferDynamic) {
+    return false;
+  }
+  return _androidClangTarget(code.targetArchitecture) != null;
+}
+
+String? _androidClangTarget(Architecture architecture) =>
+    switch (architecture) {
+      Architecture.arm => 'armv7a-linux-androideabi',
+      Architecture.arm64 => 'aarch64-linux-android',
+      Architecture.ia32 => 'i686-linux-android',
+      Architecture.x64 => 'x86_64-linux-android',
+      Architecture.riscv64 => 'riscv64-linux-android',
+      _ => null,
+    };
+
+/// Compiles the Android sources in parallel and links the resulting objects.
+///
+/// This emits the same compiler/linker options as [CBuilder.library] would for
+/// the Android dynamic-library configuration, but replaces the single serial
+/// clang invocation over all sources with per-source `-c` invocations run
+/// across CPU cores, followed by one final shared-library link.
+Future<void> _buildAndroidParallel({
+  required BuildInput input,
+  required BuildOutputBuilder output,
+  required List<String> sources,
+  required List<String> includePaths,
+  required List<String> flags,
+  required Map<String, String?> defines,
+  required List<String> libraries,
+}) async {
+  final code = input.config.code;
+  final compilerUri = code.cCompiler!.compiler;
+  final compiler = compilerUri.toFilePath();
+  final architecture = code.targetArchitecture;
+  final targetTriple = _androidClangTarget(architecture)!;
+  final minimumApi = architecture == Architecture.riscv64 ? 35 : 21;
+  final requestedApi = code.android.targetNdkApi;
+  final api = requestedApi < minimumApi ? minimumApi : requestedApi;
+  final sysroot = compilerUri.resolve('../sysroot/').toFilePath();
+
+  // Mirror CBuilder's automatic dependency tracking so hooks invalidate when a
+  // source or any header under the include directories changes.
+  output.dependencies.addAll({
+    for (final source in sources) Uri.file(source),
+    for (final includePath in includePaths)
+      ...Directory(includePath)
+          .listSync(recursive: true)
+          .whereType<File>()
+          .map((file) => file.uri),
+  });
+
+  final outDir = Directory.fromUri(input.outputDirectory);
+  if (!outDir.existsSync()) {
+    outDir.createSync(recursive: true);
+  }
+  final libUri = input.outputDirectory.resolve(
+    code.targetOS.libraryFileName('cnativeapi', DynamicLoadingBundled()),
+  );
+  final objectDirUri = input.outputDirectory.resolve('cnativeapi_objs/');
+  final objectDir = Directory.fromUri(objectDirUri);
+  if (objectDir.existsSync()) {
+    objectDir.deleteSync(recursive: true);
+  }
+  objectDir.createSync(recursive: true);
+
+  final objectPaths = [
+    for (var i = 0; i < sources.length; i++)
+      objectDirUri.resolve('out$i.o').toFilePath(),
+  ];
+
+  try {
+    final compileFlags = flags
+        .where((flag) => !flag.startsWith('-Wl,'))
+        .toList(growable: false);
+    final linkFlags = flags
+        .where((flag) => flag.startsWith('-Wl,'))
+        .toList(growable: false);
+    // CBuilder.library defaults to buildMode release and defines NDEBUG.
+    final effectiveDefines = <String, String?>{
+      ...defines,
+      'RELEASE': null,
+      'NDEBUG': null,
+    };
+    final compileArgs = <String>[
+      '--target=$targetTriple$api',
+      '--sysroot=$sysroot',
+      '-fPIC',
+      '-std=c++17',
+      '-x',
+      'c++',
+      '-Os',
+      ...compileFlags,
+      for (final entry in effectiveDefines.entries)
+        if (entry.value == null)
+          '-D${entry.key}'
+        else
+          '-D${entry.key}=${entry.value}',
+      for (final includePath in includePaths) '-I$includePath',
+    ];
+
+    final jobs = _parallelJobCount(sources.length);
+    var nextIndex = 0;
+    String? failure;
+    Future<void> worker() async {
+      while (failure == null) {
+        final index = nextIndex++;
+        if (index >= sources.length) {
+          return;
+        }
+        final source = sources[index];
+        final objectPath = objectPaths[index];
+        final args = [...compileArgs, '-c', source, '-o', objectPath];
+        final result = await Process.run(compiler, args);
+        if (result.exitCode != 0) {
+          failure ??=
+              'Failed to compile $source (exit ${result.exitCode}):\n'
+              '${_formatCommand(compiler, args)}\n'
+              '${result.stdout}${result.stderr}';
+          return;
+        }
+        final diagnostics = result.stderr.toString().trim();
+        if (diagnostics.isNotEmpty) {
+          print(diagnostics);
+        }
+      }
+    }
+
+    final workerCount = jobs < sources.length ? jobs : sources.length;
+    await Future.wait([
+      for (var i = 0; i < (workerCount < 1 ? 1 : workerCount); i++) worker(),
+    ]);
+    if (failure != null) {
+      throw StateError(failure!);
+    }
+
+    final linkArgs = <String>[
+      '--target=$targetTriple$api',
+      '--sysroot=$sysroot',
+      ...objectPaths,
+      '-Wl,-Bstatic',
+      '-l',
+      'c++',
+      '-Wl,-Bdynamic',
+      ...linkFlags,
+      '-Wl,-z,max-page-size=16384',
+      '--shared',
+      '-o',
+      libUri.toFilePath(),
+      '-Wl,-rpath,\$ORIGIN',
+      '-L${input.outputDirectory.toFilePath()}',
+      for (final library in libraries) '-l$library',
+    ];
+    final linkResult = await Process.run(compiler, linkArgs);
+    if (linkResult.exitCode != 0) {
+      throw StateError(
+        'Failed to link cnativeapi (exit ${linkResult.exitCode}):\n'
+        '${_formatCommand(compiler, linkArgs)}\n'
+        '${linkResult.stdout}${linkResult.stderr}',
+      );
+    }
+
+    output.assets.code.add(
+      CodeAsset(
+        package: input.packageName,
+        name: 'cnativeapi.dart',
+        file: libUri,
+        linkMode: DynamicLoadingBundled(),
+      ),
+    );
+  } finally {
+    try {
+      if (objectDir.existsSync()) {
+        objectDir.deleteSync(recursive: true);
+      }
+    } on FileSystemException {
+      // Leaving temporary object files behind must not fail the build.
+    }
+  }
+}
+
+int _parallelJobCount(int sourceCount) {
+  final requested = int.tryParse(
+    Platform.environment['CNATIVEAPI_BUILD_JOBS'] ?? '',
+  );
+  final cpuCount = Platform.numberOfProcessors;
+  final defaultJobs = cpuCount < 16 ? cpuCount : 16;
+  final jobs = requested != null && requested > 0 ? requested : defaultJobs;
+  if (jobs < 1) {
+    return 1;
+  }
+  return jobs < sourceCount ? jobs : (sourceCount < 1 ? 1 : sourceCount);
+}
+
+String _formatCommand(String executable, List<String> arguments) => [
+  executable,
+  for (final argument in arguments)
+    argument.contains(' ') ? '"$argument"' : argument,
+].join(' ');
 
 /// Compiles every source as Objective-C++ under ARC. The flags come after the
 /// `-x c++` that [Language.cpp] adds, so they win.
