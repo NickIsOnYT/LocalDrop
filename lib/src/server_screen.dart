@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:nativeapi/nativeapi.dart' as nativeapi;
 import 'package:tray_manager/tray_manager.dart' as tray;
 import 'package:window_manager/window_manager.dart' as window;
 
@@ -23,8 +24,7 @@ class ServerScreen extends StatefulWidget {
   State<ServerScreen> createState() => _ServerScreenState();
 }
 
-class _ServerScreenState extends State<ServerScreen>
-    with tray.TrayListener, window.WindowListener {
+class _ServerScreenState extends State<ServerScreen> {
   static const MethodChannel _platformChannel = MethodChannel(
     'localdrop/platform',
   );
@@ -59,6 +59,17 @@ class _ServerScreenState extends State<ServerScreen>
   String? _privateKeyPath;
   String? _localAddress;
   String? _error;
+  window.Window? _window;
+  window.ListenerId? _windowListenerId;
+  tray.TrayIcon? _trayIcon;
+  tray.Image? _trayImage;
+  tray.Menu? _trayMenu;
+  tray.MenuItem? _trayOpenItem;
+  tray.MenuItem? _trayExitItem;
+  tray.ListenerId? _trayListenerId;
+  tray.ListenerId? _trayOpenListenerId;
+  tray.ListenerId? _trayExitListenerId;
+  bool _exiting = false;
 
   bool get _supportsDesktopOptions => !kIsWeb && Platform.isWindows;
 
@@ -66,17 +77,14 @@ class _ServerScreenState extends State<ServerScreen>
   void initState() {
     super.initState();
     if (_supportsDesktopOptions) {
-      tray.trayManager.addListener(this);
-      window.windowManager.addListener(this);
+      _bindWindow();
     }
     unawaited(_initialize());
   }
 
   Future<void> _initialize() async {
     if (_supportsDesktopOptions) {
-      await window.windowManager.setIcon(
-        'windows/runner/resources/server_icon.ico',
-      );
+      _setWindowIcon();
     }
     await _loadSettings();
     await _loadHistory();
@@ -365,10 +373,8 @@ class _ServerScreenState extends State<ServerScreen>
     try {
       if (enabled) {
         await _ensureTray();
-        await window.windowManager.setPreventClose(true);
       } else {
-        await window.windowManager.setPreventClose(false);
-        await tray.trayManager.destroy();
+        await _disposeTray();
       }
       if (!mounted) return;
       setState(() => _runInTray = enabled);
@@ -422,59 +428,176 @@ class _ServerScreenState extends State<ServerScreen>
     }
   }
 
-  Future<void> _ensureTray() async {
-    await tray.trayManager.setIcon('windows/runner/resources/server_icon.ico');
-    await tray.trayManager.setToolTip('LocalDrop Server');
-    await tray.trayManager.setContextMenu(
-      tray.Menu(
-        items: [
-          tray.MenuItem(key: 'open', label: 'Open LocalDrop Server'),
-          tray.MenuItem.separator(),
-          tray.MenuItem(key: 'exit', label: 'Exit'),
-        ],
-      ),
+  void _setWindowIcon() {
+    final executableDirectory = File(Platform.resolvedExecutable).parent.path;
+    final separator = Platform.pathSeparator;
+    nativeapi.Application.instance.setIcon(
+      '$executableDirectory${separator}data${separator}flutter_assets'
+      '${separator}windows/runner/resources/server_icon.ico',
     );
   }
 
-  Future<void> _showWindow() async {
-    await window.windowManager.show();
-    await window.windowManager.focus();
+  Future<void> _ensureTray() async {
+    if (_trayIcon != null) return;
+    final image = tray.ImageAsset.fromAsset(
+      'windows/runner/resources/server_icon.ico',
+    );
+    if (image == null) {
+      throw ArgumentError.value(
+        'windows/runner/resources/server_icon.ico',
+        'iconPath',
+        'Unable to load tray icon',
+      );
+    }
+    final trayIcon = tray.TrayIcon.create();
+    if (trayIcon == null) {
+      image.dispose();
+      throw StateError('Unable to create the tray icon');
+    }
+    final openItem = tray.MenuItem.createWithLabelAndType(
+      'Open LocalDrop Server',
+      tray.MenuItemType.normal,
+    );
+    final exitItem = tray.MenuItem.createWithLabelAndType(
+      'Exit',
+      tray.MenuItemType.normal,
+    );
+    final menu = tray.Menu.create();
+    if (openItem == null || exitItem == null || menu == null) {
+      openItem?.dispose();
+      exitItem?.dispose();
+      menu?.dispose();
+      trayIcon.dispose();
+      image.dispose();
+      throw StateError('Unable to create the tray menu');
+    }
+    final openListenerId = openItem.addListener((event) {
+      if (event is tray.MenuItemClickedEvent) unawaited(_showWindow());
+    });
+    final exitListenerId = exitItem.addListener((event) {
+      if (event is tray.MenuItemClickedEvent) {
+        unawaited(_exitApplication());
+      }
+    });
+    menu.addItem(openItem);
+    menu.addSeparator();
+    menu.addItem(exitItem);
+    trayIcon
+      ..icon = image
+      ..setTooltip('LocalDrop Server')
+      ..setContextMenu(menu)
+      ..setContextMenuTrigger(tray.ContextMenuTrigger.rightClicked)
+      ..setVisible(true);
+    final trayListenerId = trayIcon.addListener((event) {
+      if (event is tray.TrayIconClickedEvent) unawaited(_showWindow());
+    });
+    _trayImage = image;
+    _trayIcon = trayIcon;
+    _trayMenu = menu;
+    _trayOpenItem = openItem;
+    _trayExitItem = exitItem;
+    _trayOpenListenerId = openListenerId;
+    _trayExitListenerId = exitListenerId;
+    _trayListenerId = trayListenerId;
   }
 
-  Future<void> _exitApplication() async {
-    await tray.trayManager.destroy();
-    await window.windowManager.setPreventClose(false);
-    await window.windowManager.destroy();
+  Future<void> _disposeTray() async {
+    final trayIcon = _trayIcon;
+    final image = _trayImage;
+    final menu = _trayMenu;
+    final openItem = _trayOpenItem;
+    final exitItem = _trayExitItem;
+    final trayListenerId = _trayListenerId;
+    final openListenerId = _trayOpenListenerId;
+    final exitListenerId = _trayExitListenerId;
+    _trayIcon = null;
+    _trayImage = null;
+    _trayMenu = null;
+    _trayOpenItem = null;
+    _trayExitItem = null;
+    _trayListenerId = null;
+    _trayOpenListenerId = null;
+    _trayExitListenerId = null;
+    if (trayIcon != null) {
+      if (trayListenerId != null) trayIcon.removeListener(trayListenerId);
+      trayIcon.dispose();
+    }
+    image?.dispose();
+    if (menu != null || openItem != null || exitItem != null) {
+      // Exit runs inside the clicked item's callback, so its native item has
+      // to outlive that call.
+      Timer.run(() {
+        if (openItem != null) {
+          if (openListenerId != null) {
+            openItem.removeListener(openListenerId);
+          }
+          openItem.dispose();
+        }
+        if (exitItem != null) {
+          if (exitListenerId != null) {
+            exitItem.removeListener(exitListenerId);
+          }
+          exitItem.dispose();
+        }
+        menu?.dispose();
+      });
+    }
   }
 
-  @override
-  void onWindowClose() {
+  void _bindWindow() {
+    if (_window != null) return;
+    final current = window.WindowManager.instance.getCurrent();
+    if (current == null) return;
+    _window = current;
+    _windowListenerId = current.addListener(_onWindowEvent);
+  }
+
+  void _unbindWindow() {
+    final current = _window;
+    final listenerId = _windowListenerId;
+    _window = null;
+    _windowListenerId = null;
+    if (current != null && listenerId != null) {
+      current.removeListener(listenerId);
+    }
+  }
+
+  window.Window? _currentWindow() {
+    _bindWindow();
+    return _window;
+  }
+
+  void _onWindowEvent(window.WindowEvent event) {
+    if (event is window.WindowCloseRequestedEvent) {
+      _onWindowCloseRequested(event);
+    }
+  }
+
+  void _onWindowCloseRequested(window.WindowCloseRequestedEvent event) {
+    if (_exiting) return;
+    event.request.cancel();
     if (_runInTray) {
-      unawaited(window.windowManager.hide());
+      _window?.hide();
     } else {
       unawaited(_exitApplication());
     }
   }
 
-  @override
-  void onTrayIconMouseDown() {
-    unawaited(_showWindow());
+  Future<void> _showWindow() async {
+    final current = _currentWindow();
+    if (current == null) return;
+    if (current.isMinimized) current.restore();
+    current.show();
+    current.focus();
   }
 
-  @override
-  void onTrayIconRightMouseDown() {
-    unawaited(tray.trayManager.popUpContextMenu());
-  }
-
-  @override
-  void onTrayMenuItemClick(tray.MenuItem menuItem) {
-    switch (menuItem.key) {
-      case 'open':
-        unawaited(_showWindow());
-        return;
-      case 'exit':
-        unawaited(_exitApplication());
-        return;
+  Future<void> _exitApplication() async {
+    if (_exiting) return;
+    _exiting = true;
+    await _disposeTray();
+    final current = _window;
+    if (current == null || !current.close()) {
+      nativeapi.Application.instance.quit(0);
     }
   }
 
@@ -793,8 +916,8 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   @override
   void dispose() {
     if (_supportsDesktopOptions) {
-      tray.trayManager.removeListener(this);
-      window.windowManager.removeListener(this);
+      _unbindWindow();
+      unawaited(_disposeTray());
     }
     _portController.dispose();
     _accessKeyController.dispose();

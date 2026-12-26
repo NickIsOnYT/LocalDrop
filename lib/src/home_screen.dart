@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:flutter/services.dart';
+import 'package:nativeapi/nativeapi.dart' as nativeapi;
 import 'package:tray_manager/tray_manager.dart' as tray;
 import 'package:window_manager/window_manager.dart' as window;
 
@@ -28,8 +29,7 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen>
-    with tray.TrayListener, window.WindowListener, WidgetsBindingObserver {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   static const MethodChannel _platformChannel = MethodChannel(
     'localdrop/platform',
   );
@@ -118,6 +118,17 @@ class _HomeScreenState extends State<HomeScreen>
   final GlobalKey<_ServerPresetListState> _serverPresetListKey =
       GlobalKey<_ServerPresetListState>();
   StreamSubscription<void>? _activationSubscription;
+  window.Window? _window;
+  window.ListenerId? _windowListenerId;
+  tray.TrayIcon? _trayIcon;
+  tray.Image? _trayImage;
+  tray.Menu? _trayMenu;
+  tray.MenuItem? _trayOpenItem;
+  tray.MenuItem? _trayExitItem;
+  tray.ListenerId? _trayListenerId;
+  tray.ListenerId? _trayOpenListenerId;
+  tray.ListenerId? _trayExitListenerId;
+  bool _exiting = false;
 
   static String get _defaultDeviceName {
     if (!kIsWeb && Platform.isWindows && Platform.localHostname.isNotEmpty) {
@@ -207,8 +218,7 @@ class _HomeScreenState extends State<HomeScreen>
     WidgetsBinding.instance.addObserver(this);
     _deviceSubscription = _service.devices.listen(_handleDeviceListChanged);
     if (!kIsWeb && Platform.isWindows) {
-      tray.trayManager.addListener(this);
-      window.windowManager.addListener(this);
+      _bindWindow();
       _activationSubscription = SingleInstance.activations.listen(
         (_) => unawaited(_showWindow()),
       );
@@ -1108,10 +1118,8 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       if (!kIsWeb && Platform.isWindows) {
         if (enabled) {
           await _ensureTray();
-          await window.windowManager.setPreventClose(true);
         } else {
-          await window.windowManager.setPreventClose(false);
-          await tray.trayManager.destroy();
+          await _disposeTray();
         }
       } else if (!kIsWeb && Platform.isAndroid) {
         final exempt = await _platformChannel.invokeMethod<bool>(
@@ -1153,17 +1161,166 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   }
 
   Future<void> _ensureTray() async {
-    await tray.trayManager.setIcon('windows/runner/resources/app_icon.ico');
-    await tray.trayManager.setToolTip('LocalDrop');
-    await tray.trayManager.setContextMenu(
-      tray.Menu(
-        items: [
-          tray.MenuItem(key: 'open', label: 'Open LocalDrop'),
-          tray.MenuItem.separator(),
-          tray.MenuItem(key: 'exit', label: 'Exit'),
-        ],
-      ),
+    if (_trayIcon != null) return;
+    final image = tray.ImageAsset.fromAsset(
+      'windows/runner/resources/app_icon.ico',
     );
+    if (image == null) {
+      throw ArgumentError.value(
+        'windows/runner/resources/app_icon.ico',
+        'iconPath',
+        'Unable to load tray icon',
+      );
+    }
+    final trayIcon = tray.TrayIcon.create();
+    if (trayIcon == null) {
+      image.dispose();
+      throw StateError('Unable to create the tray icon');
+    }
+    final openItem = tray.MenuItem.createWithLabelAndType(
+      'Open LocalDrop',
+      tray.MenuItemType.normal,
+    );
+    final exitItem = tray.MenuItem.createWithLabelAndType(
+      'Exit',
+      tray.MenuItemType.normal,
+    );
+    final menu = tray.Menu.create();
+    if (openItem == null || exitItem == null || menu == null) {
+      openItem?.dispose();
+      exitItem?.dispose();
+      menu?.dispose();
+      trayIcon.dispose();
+      image.dispose();
+      throw StateError('Unable to create the tray menu');
+    }
+    final openListenerId = openItem.addListener((event) {
+      if (event is tray.MenuItemClickedEvent) unawaited(_showWindow());
+    });
+    final exitListenerId = exitItem.addListener((event) {
+      if (event is tray.MenuItemClickedEvent) {
+        unawaited(_exitApplication());
+      }
+    });
+    menu.addItem(openItem);
+    menu.addSeparator();
+    menu.addItem(exitItem);
+    trayIcon
+      ..icon = image
+      ..setTooltip('LocalDrop')
+      ..setContextMenu(menu)
+      ..setContextMenuTrigger(tray.ContextMenuTrigger.rightClicked)
+      ..setVisible(true);
+    final trayListenerId = trayIcon.addListener((event) {
+      if (event is tray.TrayIconClickedEvent) unawaited(_showWindow());
+    });
+    _trayImage = image;
+    _trayIcon = trayIcon;
+    _trayMenu = menu;
+    _trayOpenItem = openItem;
+    _trayExitItem = exitItem;
+    _trayOpenListenerId = openListenerId;
+    _trayExitListenerId = exitListenerId;
+    _trayListenerId = trayListenerId;
+  }
+
+  Future<void> _disposeTray() async {
+    final trayIcon = _trayIcon;
+    final image = _trayImage;
+    final menu = _trayMenu;
+    final openItem = _trayOpenItem;
+    final exitItem = _trayExitItem;
+    final trayListenerId = _trayListenerId;
+    final openListenerId = _trayOpenListenerId;
+    final exitListenerId = _trayExitListenerId;
+    _trayIcon = null;
+    _trayImage = null;
+    _trayMenu = null;
+    _trayOpenItem = null;
+    _trayExitItem = null;
+    _trayListenerId = null;
+    _trayOpenListenerId = null;
+    _trayExitListenerId = null;
+    if (trayIcon != null) {
+      if (trayListenerId != null) trayIcon.removeListener(trayListenerId);
+      trayIcon.dispose();
+    }
+    image?.dispose();
+    if (menu != null || openItem != null || exitItem != null) {
+      // Exit runs inside the clicked item's callback, so its native item has
+      // to outlive that call.
+      Timer.run(() {
+        if (openItem != null) {
+          if (openListenerId != null) {
+            openItem.removeListener(openListenerId);
+          }
+          openItem.dispose();
+        }
+        if (exitItem != null) {
+          if (exitListenerId != null) {
+            exitItem.removeListener(exitListenerId);
+          }
+          exitItem.dispose();
+        }
+        menu?.dispose();
+      });
+    }
+  }
+
+  void _bindWindow() {
+    if (_window != null) return;
+    final current = window.WindowManager.instance.getCurrent();
+    if (current == null) return;
+    _window = current;
+    _windowListenerId = current.addListener(_onWindowEvent);
+  }
+
+  void _unbindWindow() {
+    final current = _window;
+    final listenerId = _windowListenerId;
+    _window = null;
+    _windowListenerId = null;
+    if (current != null && listenerId != null) {
+      current.removeListener(listenerId);
+    }
+  }
+
+  window.Window? _currentWindow() {
+    _bindWindow();
+    return _window;
+  }
+
+  void _onWindowEvent(window.WindowEvent event) {
+    switch (event) {
+      case window.WindowFocusedEvent():
+        _markAppActive(true);
+        unawaited(_service.ensureDiscovery());
+      case window.WindowBlurredEvent():
+        _markAppActive(false);
+      case window.WindowMinimizedEvent():
+        _markAppActive(false);
+      case window.WindowRestoredEvent():
+        _markAppActive(true);
+        unawaited(_service.ensureDiscovery());
+      case window.WindowCloseRequestedEvent():
+        _onWindowCloseRequested(event);
+      default:
+        break;
+    }
+  }
+
+  void _onWindowCloseRequested(window.WindowCloseRequestedEvent event) {
+    if (_exiting) return;
+    event.request.cancel();
+    if (_runInBackground) {
+      // Keep advertising right away so hidden windows do not look offline
+      // while the interval beacon catches up.
+      _service.refreshPresence();
+      _markAppActive(false);
+      _window?.hide();
+    } else {
+      unawaited(_exitApplication());
+    }
   }
 
   Future<void> _chooseSaveDirectory() async {
@@ -1200,28 +1357,6 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   }
 
   @override
-  void onWindowFocus() {
-    _markAppActive(true);
-    unawaited(_service.ensureDiscovery());
-  }
-
-  @override
-  void onWindowBlur() {
-    _markAppActive(false);
-  }
-
-  @override
-  void onWindowMinimize() {
-    _markAppActive(false);
-  }
-
-  @override
-  void onWindowRestore() {
-    _markAppActive(true);
-    unawaited(_service.ensureDiscovery());
-  }
-
-  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _markAppActive(state == AppLifecycleState.resumed);
     if (state == AppLifecycleState.resumed) {
@@ -1230,55 +1365,26 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     }
   }
 
-  @override
-  void onWindowClose() {
-    if (_runInBackground) {
-      // Keep advertising right away so hidden windows do not look offline
-      // while the interval beacon catches up.
-      _service.refreshPresence();
-      _markAppActive(false);
-      unawaited(window.windowManager.hide());
-    } else {
-      unawaited(window.windowManager.destroy());
-    }
-  }
-
-  @override
-  void onTrayIconMouseDown() {
-    unawaited(_showWindow());
-  }
-
-  @override
-  void onTrayIconRightMouseDown() {
-    unawaited(tray.trayManager.popUpContextMenu());
-  }
-
-  @override
-  void onTrayMenuItemClick(tray.MenuItem menuItem) {
-    switch (menuItem.key) {
-      case 'open':
-        unawaited(_showWindow());
-        return;
-      case 'exit':
-        unawaited(_exitApplication());
-        return;
-    }
-  }
-
   Future<void> _showWindow() async {
-    if (await window.windowManager.isMinimized()) {
-      await window.windowManager.restore();
+    final current = _currentWindow();
+    if (current == null) return;
+    if (current.isMinimized) {
+      current.restore();
     }
-    await window.windowManager.show();
-    await window.windowManager.focus();
+    current.show();
+    current.focus();
     _markAppActive(true);
     unawaited(_service.ensureDiscovery());
   }
 
   Future<void> _exitApplication() async {
-    await tray.trayManager.destroy();
-    await window.windowManager.setPreventClose(false);
-    await window.windowManager.destroy();
+    if (_exiting) return;
+    _exiting = true;
+    await _disposeTray();
+    final current = _window;
+    if (current == null || !current.close()) {
+      nativeapi.Application.instance.quit(0);
+    }
   }
 
   Future<void> _startService() async {
@@ -2962,8 +3068,8 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     _pendingFileConflict = null;
     _incomingBatchRevision.dispose();
     if (!kIsWeb && Platform.isWindows) {
-      tray.trayManager.removeListener(this);
-      window.windowManager.removeListener(this);
+      _unbindWindow();
+      unawaited(_disposeTray());
     }
     _activationSubscription?.cancel();
     _activeServerPresetTimer?.cancel();
