@@ -1139,6 +1139,8 @@ class LocalShareService {
             token.isEmpty) {
           continue;
         }
+        // Never list this client itself, even if a server echoes it back.
+        if (id == _deviceId || token == _token) continue;
         final namespacedId = 'server:${preset.id}:$id';
         final clientProtocol = item['protocol'];
         final clientFeatures = <String>{};
@@ -1520,7 +1522,9 @@ class LocalShareService {
     if (!_localDiscoveryActive) return;
     try {
       final decoded = jsonDecode(utf8.decode(datagram.data));
-      if (decoded is! Map<String, dynamic> || decoded['id'] == _deviceId) {
+      if (decoded is! Map<String, dynamic> ||
+          decoded['id'] == _deviceId ||
+          decoded['token'] == _token) {
         return;
       }
       final discoveryProtocol = decoded['protocol'];
@@ -1800,8 +1804,18 @@ class LocalShareService {
 
   void _publishDevices() {
     if (_devicesController.isClosed) return;
-    final devices = [..._knownDevices.values, ..._serverDevices.values]
-      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    final devices =
+        [..._knownDevices.values, ..._serverDevices.values]
+            .where(
+              (device) =>
+                  device.id != _deviceId &&
+                  device.serverDeviceId != _deviceId &&
+                  device.token != _token,
+            )
+            .toList()
+          ..sort(
+            (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+          );
     _devicesController.add(List.unmodifiable(devices));
   }
 

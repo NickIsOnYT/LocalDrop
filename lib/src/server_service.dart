@@ -252,6 +252,14 @@ class LocalDropServerService {
       protocol: protocol,
       features: features,
     );
+    // A relaunched client gets a fresh id, but keeps its address and name.
+    // Drop the old registration so it cannot see itself as another device.
+    _clients.removeWhere(
+      (clientId, client) =>
+          clientId != id &&
+          client.address == remoteAddress &&
+          client.name == name.trim(),
+    );
     _publishClients();
 
     final responseClients = _clients.values

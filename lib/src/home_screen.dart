@@ -1848,6 +1848,14 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     });
   }
 
+  String _incomingBatchReceivedLabel(_IncomingBatch batch) {
+    final received = batch.completed.length;
+    if (batch.isComplete && batch.failed.isEmpty && received >= batch.total) {
+      return 'Received $received files';
+    }
+    return 'Received $received of ${batch.total} files';
+  }
+
   void _maybeNotifyIncomingBatch(_IncomingBatch batch, ReceivedFile? file) {
     if (batch.notificationShown || batch.total <= 1) return;
     final attempted = batch.completed.length + batch.failed.length;
@@ -1893,6 +1901,13 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
         }
         _incomingBatchRevision.value++;
         _maybeNotifyIncomingBatch(batch, null);
+        if (batch.total > 1 && batch.isComplete && mounted) {
+          final messenger = ScaffoldMessenger.of(context);
+          messenger.clearSnackBars();
+          messenger.showSnackBar(
+            SnackBar(content: Text(_incomingBatchReceivedLabel(batch))),
+          );
+        }
       }
     }
     final name = senderName?.trim();
@@ -1996,7 +2011,8 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       size: file.size,
     );
     final activeBatch = batch;
-    if (activeBatch != null && activeBatch.total > 1) {
+    final isMultiFileBatch = activeBatch != null && activeBatch.total > 1;
+    if (isMultiFileBatch) {
       _maybeNotifyIncomingBatch(activeBatch, file);
     } else {
       unawaited(
@@ -2013,7 +2029,13 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     final messenger = ScaffoldMessenger.of(context);
     if (batchId != null) messenger.clearSnackBars();
     messenger.showSnackBar(
-      SnackBar(content: Text('Received ${file.fileName}')),
+      SnackBar(
+        content: Text(
+          isMultiFileBatch
+              ? _incomingBatchReceivedLabel(activeBatch)
+              : 'Received ${file.fileName}',
+        ),
+      ),
     );
   }
 
@@ -2189,6 +2211,22 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
   }
 
   Future<void> _pickFolder() async {
+    if (!kIsWeb && Platform.isAndroid) {
+      try {
+        final path = await _platformChannel.invokeMethod<String>(
+          'pickSendFolder',
+        );
+        if (path == null || path.isEmpty || !mounted) return;
+        await _addFolder(Directory(path), temporary: true);
+      } on MissingPluginException {
+        _showMessage('Folder sending is only available on desktop.');
+      } on PlatformException catch (error) {
+        if (mounted) {
+          _showMessage('Could not choose a folder: ${error.message}');
+        }
+      }
+      return;
+    }
     final uri = await FilePicker.pickDirectory();
     if (uri == null || !mounted) return;
     if (uri.scheme != 'file') {
@@ -3106,13 +3144,27 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
                   final isWide = isAndroid
                       ? isLandscape
                       : constraints.maxWidth >= 900;
-                  final filesPanel = _buildFilesPanel();
                   final devicesPanel = _buildDevicesPanel();
+                  final queuedFiles = _pendingItems.isNotEmpty
+                      ? _buildQueuedFilesPanel()
+                      : null;
                   final panels = isWide
                       ? Row(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Expanded(flex: 6, child: filesPanel),
+                            Expanded(
+                              flex: 6,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  _buildFileControls(),
+                                  if (queuedFiles != null) ...[
+                                    const SizedBox(height: 16),
+                                    queuedFiles,
+                                  ],
+                                ],
+                              ),
+                            ),
                             const SizedBox(width: 20),
                             Expanded(flex: 4, child: devicesPanel),
                           ],
@@ -3120,9 +3172,13 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
                       : Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            filesPanel,
+                            _buildFileControls(),
                             const SizedBox(height: 20),
                             devicesPanel,
+                            if (queuedFiles != null) ...[
+                              const SizedBox(height: 20),
+                              queuedFiles,
+                            ],
                           ],
                         );
                   return Align(
@@ -3345,7 +3401,7 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     );
   }
 
-  Widget _buildFilesPanel() {
+  Widget _buildFileControls() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -3380,45 +3436,50 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
             ),
           ),
         ),
-        if (_pendingItems.isNotEmpty) ...[
-          const SizedBox(height: 16),
-          Row(
-            children: [
-              Text(
-                'Queued files',
-                style: Theme.of(context).textTheme.titleSmall,
-              ),
-              const Spacer(),
-              TextButton(
-                onPressed: _sendingFile == null ? _clearPendingItems : null,
-                child: const Text('Clear'),
-              ),
-            ],
-          ),
-          Card(
-            clipBehavior: Clip.antiAlias,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 360),
-              child: ListView.separated(
-                shrinkWrap: true,
-                padding: EdgeInsets.zero,
-                itemCount: _pendingItems.length,
-                separatorBuilder: (context, index) =>
-                    const Divider(height: 1, indent: 16, endIndent: 16),
-                itemBuilder: (context, index) {
-                  final item = _pendingItems[index];
-                  return _PendingItemRow(
-                    item: item,
-                    completedCount: _sendCompletedFiles[item.path] ?? 0,
-                    onRemove: _sendingFile == null
-                        ? () => _removePendingItem(index)
-                        : null,
-                  );
-                },
-              ),
+      ],
+    );
+  }
+
+  Widget _buildQueuedFilesPanel() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Text('Queued files', style: Theme.of(context).textTheme.titleSmall),
+            const Spacer(),
+            TextButton(
+              onPressed: _sendingFile == null ? _clearPendingItems : null,
+              child: const Text('Clear'),
+            ),
+          ],
+        ),
+        Card(
+          clipBehavior: Clip.antiAlias,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 360),
+            child: ListView.separated(
+              // Keep the nested list from claiming page drags when it fits;
+              // otherwise dragging over a short queue cannot scroll the page.
+              primary: false,
+              shrinkWrap: true,
+              padding: EdgeInsets.zero,
+              itemCount: _pendingItems.length,
+              separatorBuilder: (context, index) =>
+                  const Divider(height: 1, indent: 16, endIndent: 16),
+              itemBuilder: (context, index) {
+                final item = _pendingItems[index];
+                return _PendingItemRow(
+                  item: item,
+                  completedCount: _sendCompletedFiles[item.path] ?? 0,
+                  onRemove: _sendingFile == null
+                      ? () => _removePendingItem(index)
+                      : null,
+                );
+              },
             ),
           ),
-        ],
+        ),
       ],
     );
   }

@@ -40,6 +40,7 @@ class MainActivity : FlutterActivity() {
     private val folderPickerRequest = 4401
     private val notificationPermissionRequest = 4402
     private val batteryOptimizationRequest = 4403
+    private val sendFolderPickerRequest = 4404
     private val notificationChannelId = "localdrop_transfers"
     private val conflictChannelId = "localdrop_conflicts"
     private val sharedFileChunkSize = 100
@@ -47,6 +48,7 @@ class MainActivity : FlutterActivity() {
     private val clipboardSuffixCounters = HashMap<String, Int>()
     private val fileExecutor = Executors.newSingleThreadExecutor()
     private var folderPickerResult: MethodChannel.Result? = null
+    private var sendFolderPickerResult: MethodChannel.Result? = null
     private var batteryOptimizationResult: MethodChannel.Result? = null
     private var notificationPermissionResult: MethodChannel.Result? = null
     private var notificationPermissionRequested = false
@@ -101,6 +103,7 @@ class MainActivity : FlutterActivity() {
                     "showConflictNotification" -> showConflictNotification(call, result)
                     "cancelNotification" -> cancelNotification(call, result)
                     "pickSaveDirectory" -> pickSaveDirectory(result)
+                    "pickSendFolder" -> pickSendFolder(result)
                     "saveFileToTree" -> saveFileToTree(call, result)
                     "fileExistsInTree" -> fileExistsInTree(call, result)
                     else -> result.notImplemented()
@@ -479,8 +482,12 @@ class MainActivity : FlutterActivity() {
         val documentId = try {
             DocumentsContract.getDocumentId(uri)
         } catch (_: Exception) {
-            return
-        }
+            try {
+                DocumentsContract.getTreeDocumentId(uri)
+            } catch (_: Exception) {
+                return
+            }
+        }.takeIf { it.isNotEmpty() } ?: return
         val childrenUri = try {
             DocumentsContract.buildChildDocumentsUriUsingTree(uri, documentId)
         } catch (_: Exception) {
@@ -1042,6 +1049,72 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun pickSendFolder(result: MethodChannel.Result) {
+        if (folderPickerResult != null || sendFolderPickerResult != null) {
+            result.error("picker_busy", "A folder picker is already open.", null)
+            return
+        }
+
+        sendFolderPickerResult = result
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivityForResult(intent, sendFolderPickerRequest)
+        } catch (error: Exception) {
+            sendFolderPickerResult = null
+            result.error("folder_picker_failed", error.message, null)
+        }
+    }
+
+    private fun importPickedFolder(uri: Uri, result: MethodChannel.Result) {
+        fileExecutor.execute {
+            try {
+                val session = File(
+                    cacheDir,
+                    "localdrop_clipboard/${System.currentTimeMillis()}"
+                )
+                if (!session.mkdirs() && !session.exists()) {
+                    throw IllegalStateException(
+                        "Could not create a temporary folder."
+                    )
+                }
+                reservedClipboardPaths.clear()
+                clipboardSuffixCounters.clear()
+                val target = uniqueClipboardFile(
+                    session,
+                    sanitizeClipboardName(treeDisplayName(uri) ?: "Folder")
+                )
+                if (!target.mkdirs() && !target.exists()) {
+                    throw IllegalStateException(
+                        "Could not create a temporary folder."
+                    )
+                }
+                copyClipboardDocumentChildren(uri, target)
+                runOnUiThread { result.success(target.absolutePath) }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    result.error(
+                        "folder_copy_failed",
+                        error.message,
+                        null
+                    )
+                }
+            }
+        }
+    }
+
+    private fun treeDisplayName(uri: Uri): String? {
+        val documentUri = try {
+            DocumentsContract.buildDocumentUriUsingTree(
+                uri,
+                DocumentsContract.getTreeDocumentId(uri)
+            )
+        } catch (_: Exception) {
+            uri
+        }
+        return clipboardDisplayName(documentUri) ?: clipboardDisplayName(uri)
+    }
+
     private fun saveFileToTree(call: io.flutter.plugin.common.MethodCall, result: MethodChannel.Result) {
         val treeUri = call.argument<String>("treeUri")?.let(Uri::parse)
         val sourcePath = call.argument<String>("sourcePath")
@@ -1285,6 +1358,17 @@ class MainActivity : FlutterActivity() {
                 Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
                     powerManager.isIgnoringBatteryOptimizations(packageName)
             )
+            return
+        }
+        if (requestCode == sendFolderPickerRequest) {
+            val result = sendFolderPickerResult
+            sendFolderPickerResult = null
+            if (result == null) return
+            if (resultCode != Activity.RESULT_OK || data?.data == null) {
+                result.success(null)
+                return
+            }
+            importPickedFolder(data.data!!, result)
             return
         }
         if (requestCode != folderPickerRequest) return
