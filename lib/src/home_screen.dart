@@ -3809,18 +3809,28 @@ class _TransferProgressCard extends StatelessWidget {
                 ),
               ),
               if (onShowFiles != null)
-                TextButton.icon(
+                TextButton(
                   onPressed: onShowFiles,
                   style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: const Size(0, 44),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
                     foregroundColor: const Color(0xFFB7E27A),
+                    tapTargetSize: MaterialTapTargetSize.padded,
                   ),
-                  icon: const Icon(Icons.list_alt_rounded, size: 18),
-                  label: Text(
-                    filesLabel ?? 'Files',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.list_alt_rounded, size: 18),
+                      const SizedBox(width: 8),
+                      Text(
+                        filesLabel ?? 'Files',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
                   ),
                 ),
               if (onCancel != null)
