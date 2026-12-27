@@ -2554,46 +2554,58 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
       setState(_sendCompletedFiles.clear);
     }
 
-    for (final recipient in recipients) {
-      if (batchId != null) {
-        await _service.announceTransferBatch(
-          recipient,
-          batchId: batchId,
-          files: batchFiles,
-        );
-        if (!mounted) return;
+    try {
+      for (final recipient in recipients) {
+        if (batchId != null) {
+          await _service.announceTransferBatch(
+            recipient,
+            batchId: batchId,
+            files: batchFiles,
+          );
+          if (!mounted) return;
+        }
+        for (var index = 0; index < outgoing.length; index++) {
+          final entry = outgoing[index];
+          if (!mounted) return;
+          final outcome = await _sendOneFile(
+            entry.file,
+            recipient,
+            relativePath: entry.relativePath,
+            batchId: batchId,
+            batchIndex: batchId == null ? null : index,
+            batchTotal: batchId == null ? null : outgoing.length,
+            batchFiles: batchFiles,
+          );
+          if (outcome != _SendOutcome.sent) {
+            await _logUnfinishedSend(outcome, entry, recipient);
+            _reportSendOutcome(outcome);
+            return;
+          }
+          _addHistoryEntry(
+            direction: TransferDirection.sent,
+            fileName: entry.name,
+            peerName: recipient.name,
+            size: await _historyFileSize(entry.file),
+          );
+          deliveredRecipients[index]++;
+          if (deliveredRecipients[index] >= recipients.length && mounted) {
+            final itemPath = entry.item.path;
+            setState(() {
+              _sendCompletedFiles[itemPath] =
+                  (_sendCompletedFiles[itemPath] ?? 0) + 1;
+            });
+          }
+        }
       }
-      for (var index = 0; index < outgoing.length; index++) {
-        final entry = outgoing[index];
-        if (!mounted) return;
-        final outcome = await _sendOneFile(
-          entry.file,
-          recipient,
-          relativePath: entry.relativePath,
-          batchId: batchId,
-          batchIndex: batchId == null ? null : index,
-          batchTotal: batchId == null ? null : outgoing.length,
-          batchFiles: batchFiles,
-        );
-        if (outcome != _SendOutcome.sent) {
-          await _logUnfinishedSend(outcome, entry, recipient);
-          _reportSendOutcome(outcome);
-          return;
-        }
-        _addHistoryEntry(
-          direction: TransferDirection.sent,
-          fileName: entry.name,
-          peerName: recipient.name,
-          size: await _historyFileSize(entry.file),
-        );
-        deliveredRecipients[index]++;
-        if (deliveredRecipients[index] >= recipients.length && mounted) {
-          final itemPath = entry.item.path;
-          setState(() {
-            _sendCompletedFiles[itemPath] =
-                (_sendCompletedFiles[itemPath] ?? 0) + 1;
-          });
-        }
+    } finally {
+      // Keep the transfer dock visible across the whole batch; only clear it
+      // once every file has been sent (or the batch stopped early).
+      if (mounted) {
+        setState(() {
+          _sendingFile = null;
+          _sendCancellation = null;
+          _transferProgress = null;
+        });
       }
     }
 
@@ -2676,14 +2688,6 @@ if ($allowed.Count -gt 0) { 'ALLOWED' } else { 'MISSING' }
     } catch (error) {
       if (mounted) _showMessage('Could not send $fileName: $error');
       return _SendOutcome.failed;
-    } finally {
-      if (mounted) {
-        setState(() {
-          _sendingFile = null;
-          _sendCancellation = null;
-          _transferProgress = null;
-        });
-      }
     }
   }
 
